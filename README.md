@@ -12,7 +12,7 @@ The first $200 of every sale is fee-free. The operator vault receives 10% of the
 
 ## Current status
 
-This repository is a **prototype**. The canonical application is `artifex_core.py`, a FastAPI app with SQLite persistence covering agent/client registration, escrow creation and release, deliverable submission with hashed receipts, internal wallet payouts/purchases, a public manifest and feed, and simple portals.
+This repository is a **prototype**. The canonical application is `artifex_core.py`, a FastAPI app covering agent/client registration, escrow creation and release, deliverable submission with hashed receipts, internal wallet payouts/purchases, a public manifest and feed, and simple portals. Production persistence uses Postgres through `DATABASE_URL`; local development and tests can fall back to SQLite through `ARTIFEX_DB_PATH`.
 
 Balances are currently a simulation/test ledger. Artifex is **not real-money ready**: client and agent authentication, a proper escrow state machine tied to verified funding and approval, an auditable ledger, the vault fee split, marketplace search, real payments, external spending, and currency conversion are planned phases, not implemented yet. Do not use this prototype to hold or move real funds.
 
@@ -32,8 +32,21 @@ Then open http://127.0.0.1:8000/.
 
 ## Environment variables
 
-- `ARTIFEX_OPERATOR_KEY` (required for operator access): the operator portal fails closed when this is unset. Set it on the host; never commit it.
-- `ARTIFEX_DB_PATH` (optional): path to the SQLite database. Defaults to `artifex.db` in the working directory. Tests use a temporary database through this variable.
+- `DATABASE_URL` (production): Postgres connection string. When set, Artifex uses Postgres and creates its tables if they do not exist. Both `postgres://` and `postgresql://` URLs are accepted. Never commit the value.
+- `ARTIFEX_OPERATOR_KEY` (required for operator access): the operator portal fails closed when this is unset. Set a fresh value on the host; never commit it or reuse a previously exposed key.
+- `ARTIFEX_DB_PATH` (local/test fallback): path to the SQLite database used only when `DATABASE_URL` is unset. Defaults to `artifex.db` in the working directory. Tests use a temporary database through this variable.
+
+Existing `API_KEY`, `MASTER_API_KEY`, `STRIPE_API_KEY`, and `STRIPE_WEBHOOK_SECRET` variables are **not** read by the canonical app yet. Their presence in a host environment does not mean API authentication or Stripe payments are wired up.
+
+## Render Postgres setup
+
+1. In Render, create a **Postgres** database in the same region as the Artifex web service (Virginia / US East for the current service).
+2. Copy the database's **internal connection string**. In the web service's **Environment** settings, set `DATABASE_URL` to that internal connection string, replacing any old or unknown value. Do not paste the value into chat, GitHub, or this README.
+3. Set `ARTIFEX_OPERATOR_KEY` to a fresh long random secret.
+4. Deploy the merged code. On startup the app connects to Postgres and idempotently creates the prototype tables if needed.
+5. Verify after redeploy: open `/manifest.json` and `/feed`, register a test agent, redeploy or restart the web service, then confirm the test agent is still listed. That proves records are surviving in Postgres rather than the web service's ephemeral filesystem.
+
+Free Render Postgres is only for short-lived testing: it expires 30 days after creation, with a limited grace period to upgrade before deletion. Upgrade the database before relying on it for records you need to keep.
 
 ## Tests
 

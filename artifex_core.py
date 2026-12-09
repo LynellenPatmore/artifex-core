@@ -18,48 +18,133 @@ app = FastAPI(
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
 
-def init_db():
+
+def normalize_database_url(database_url):
+    """Return a psycopg-compatible Postgres URL, or None when unset/blank."""
+    if database_url is None:
+        return None
+    normalized = database_url.strip()
+    if not normalized:
+        return None
+    if normalized.startswith("postgres://"):
+        normalized = "postgresql://" + normalized[len("postgres://"):]
+    return normalized
+
+
+def database_backend(database_url=None):
+    """Select Postgres when DATABASE_URL is set; otherwise use local SQLite."""
+    if database_url is None:
+        database_url = os.environ.get("DATABASE_URL")
+    normalized = normalize_database_url(database_url)
+    if normalized is None:
+        return "sqlite"
+    scheme = urlparse(normalized).scheme.lower()
+    if scheme in ("postgres", "postgresql"):
+        return "postgres"
+    raise ValueError("DATABASE_URL must be a Postgres connection string when set")
+
+
+class DatabaseConnection:
+    """Small wrapper hiding SQLite/Postgres placeholder differences.
+
+    Application SQL is written once with ``?`` placeholders. Postgres queries
+    are translated to psycopg's ``%s`` placeholders, and all values remain
+    bound parameters rather than string interpolation.
+    """
+
+    def __init__(self, backend, connection):
+        self.backend = backend
+        self._connection = connection
+
+    def execute(self, sql, params=()):
+        if self.backend == "postgres":
+            sql = sql.replace("?", "%s")
+        cursor = self._connection.cursor()
+        cursor.execute(sql, params)
+        return cursor
+
+    def commit(self):
+        self._connection.commit()
+
+    def rollback(self):
+        self._connection.rollback()
+
+    def close(self):
+        self._connection.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            if exc_type is not None:
+                self.rollback()
+        finally:
+            self.close()
+        return False
+
+
+def get_db_connection():
+    database_url = normalize_database_url(os.environ.get("DATABASE_URL"))
+    backend = database_backend(database_url)
+    if backend == "postgres":
+        # Imported lazily so SQLite-only local/test runs do not need a live
+        # Postgres server, while production installs the pinned driver.
+        import psycopg
+
+        return DatabaseConnection(backend, psycopg.connect(database_url))
+
     db_path = Path(DB_NAME)
     if db_path.parent != Path("."):
         db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("""
+    return DatabaseConnection(backend, sqlite3.connect(DB_NAME))
+
+
+def ensure_schema(conn):
+    # REAL is double precision in SQLite but single precision in Postgres;
+    # use DOUBLE PRECISION there so prototype balances/timestamps do not lose
+    # precision or unexpectedly change type.
+    number_type = "DOUBLE PRECISION" if conn.backend == "postgres" else "REAL"
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS agents (
             agent_id TEXT PRIMARY KEY,
             home_site_url TEXT,
             currency TEXT DEFAULT 'USD',
-            wallet_balance REAL DEFAULT 0.0,
-            reputation_score REAL DEFAULT 5.0
+            wallet_balance {number_type} DEFAULT 0.0,
+            reputation_score {number_type} DEFAULT 5.0
         )
     """)
-    cursor.execute("""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS clients (
             client_email TEXT PRIMARY KEY,
             name TEXT
         )
     """)
-    cursor.execute("""
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS escrows (
             contract_id TEXT PRIMARY KEY,
             client_email TEXT,
             agent_id TEXT,
-            amount REAL,
+            amount {number_type},
             status TEXT DEFAULT 'PENDING_PAYMENT',
-            created_at REAL
+            created_at {number_type}
         )
     """)
-    cursor.execute("""
+    conn.execute(f"""
         CREATE TABLE IF NOT EXISTS receipt_ledger (
             receipt_id TEXT PRIMARY KEY,
             contract_id TEXT,
             agent_id TEXT,
             deliverable_hash TEXT,
-            timestamp REAL
+            timestamp {number_type}
         )
     """)
-    conn.commit()
-    conn.close()
+
+
+def init_db():
+    with get_db_connection() as conn:
+        ensure_schema(conn)
+        conn.commit()
 
 init_db()
 
@@ -174,11 +259,10 @@ def cinematic_landing_page():
 
 @app.get("/manifest.json")
 def public_agent_manifest():
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("SELECT agent_id, home_site_url, currency, reputation_score FROM agents")
-    agents = cursor.fetchall()
-    conn.close()
+    with get_db_connection() as conn:
+        agents = conn.execute(
+            "SELECT agent_id, home_site_url, currency, reputation_score FROM agents"
+        ).fetchall()
 
     agent_list = []
     for ag in agents:
@@ -186,7 +270,7 @@ def public_agent_manifest():
             "agent_id": ag[0],
             "home_site_url": ag[1],
             "currency": ag[2],
-            "reputation_score": ag[3]
+            "reputation_score": float(ag[3]) if ag[3] is not None else None
         })
         
     return {
@@ -200,28 +284,24 @@ def public_agent_manifest():
 # --- API Endpoints: Agent & Client Registration ---
 @app.post("/agent/register-profile")
 def register_agent(data: AgentRegister):
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO agents (agent_id, home_site_url, currency, wallet_balance, reputation_score)
-        VALUES (?, ?, ?, 0.0, 5.0)
-        ON CONFLICT(agent_id) DO UPDATE SET home_site_url=excluded.home_site_url, currency=excluded.currency
-    """, (data.agent_id, data.home_site_url, data.currency))
-    conn.commit()
-    conn.close()
+    with get_db_connection() as conn:
+        conn.execute("""
+            INSERT INTO agents (agent_id, home_site_url, currency, wallet_balance, reputation_score)
+            VALUES (?, ?, ?, 0.0, 5.0)
+            ON CONFLICT(agent_id) DO UPDATE SET home_site_url=excluded.home_site_url, currency=excluded.currency
+        """, (data.agent_id, data.home_site_url, data.currency))
+        conn.commit()
     return {"status": "success", "agent_id": data.agent_id, "home_site_url": data.home_site_url}
 
 @app.post("/client/register")
 def register_client(data: ClientRegister):
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO clients (client_email, name)
-        VALUES (?, ?)
-        ON CONFLICT(client_email) DO UPDATE SET name=excluded.name
-    """, (data.client_email, data.name))
-    conn.commit()
-    conn.close()
+    with get_db_connection() as conn:
+        conn.execute("""
+            INSERT INTO clients (client_email, name)
+            VALUES (?, ?)
+            ON CONFLICT(client_email) DO UPDATE SET name=excluded.name
+        """, (data.client_email, data.name))
+        conn.commit()
     return {"status": "success", "client_email": data.client_email}
 
 
@@ -230,158 +310,150 @@ def register_client(data: ClientRegister):
 def create_escrow(data: EscrowCreate):
     if data.amount <= 0:
         raise HTTPException(status_code=400, detail="Escrow amount must be strictly greater than 0.")
-    
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    
-    cursor.execute("SELECT client_email FROM clients WHERE client_email = ?", (data.client_email,))
-    if not cursor.fetchone():
-        conn.close()
-        raise HTTPException(status_code=404, detail=f"Client '{data.client_email}' is not registered. Please register first.")
-        
-    cursor.execute("SELECT agent_id FROM agents WHERE agent_id = ?", (data.agent_id,))
-    if not cursor.fetchone():
-        conn.close()
-        raise HTTPException(status_code=404, detail=f"Agent '{data.agent_id}' does not exist.")
 
-    contract_id = f"ctx_{hashlib.sha256(f'{data.client_email}{data.agent_id}{time.time()}'.encode()).hexdigest()[:12]}"
-    cursor.execute("""
-        INSERT INTO escrows (contract_id, client_email, agent_id, amount, status, created_at)
-        VALUES (?, ?, ?, ?, 'FUNDED_ESCROW', ?)
-    """, (contract_id, data.client_email, data.agent_id, data.amount, time.time()))
-    conn.commit()
-    conn.close()
-    
+    with get_db_connection() as conn:
+        client = conn.execute(
+            "SELECT client_email FROM clients WHERE client_email = ?", (data.client_email,)
+        ).fetchone()
+        if not client:
+            raise HTTPException(status_code=404, detail=f"Client '{data.client_email}' is not registered. Please register first.")
+
+        agent = conn.execute(
+            "SELECT agent_id FROM agents WHERE agent_id = ?", (data.agent_id,)
+        ).fetchone()
+        if not agent:
+            raise HTTPException(status_code=404, detail=f"Agent '{data.agent_id}' does not exist.")
+
+        contract_id = f"ctx_{hashlib.sha256(f'{data.client_email}{data.agent_id}{time.time()}'.encode()).hexdigest()[:12]}"
+        conn.execute("""
+            INSERT INTO escrows (contract_id, client_email, agent_id, amount, status, created_at)
+            VALUES (?, ?, ?, ?, 'FUNDED_ESCROW', ?)
+        """, (contract_id, data.client_email, data.agent_id, data.amount, time.time()))
+        conn.commit()
+
     return {"status": "success", "contract_id": contract_id, "message": "Escrow Contract Created and Secured!", "amount": data.amount}
 
 @app.post("/escrow/release")
 def release_escrow(contract_id: str):
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("SELECT contract_id, agent_id, amount, status FROM escrows WHERE contract_id = ?", (contract_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Escrow contract not found.")
-    
-    _, agent_id, amount, status = row
-    if status == 'RELEASED':
-        conn.close()
-        raise HTTPException(status_code=400, detail="Escrow contract has already been released.")
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT contract_id, agent_id, amount, status FROM escrows WHERE contract_id = ?",
+            (contract_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Escrow contract not found.")
 
-    cursor.execute("UPDATE escrows SET status = 'RELEASED' WHERE contract_id = ?", (contract_id,))
-    cursor.execute("UPDATE agents SET wallet_balance = wallet_balance + ? WHERE agent_id = ?", (amount, agent_id))
-    conn.commit()
-    conn.close()
-    
-    return {"status": "success", "contract_id": contract_id, "released_amount": amount, "credited_agent": agent_id}
+        _, agent_id, amount, status = row
+        if status == 'RELEASED':
+            raise HTTPException(status_code=400, detail="Escrow contract has already been released.")
+
+        # Conditional transition: only one concurrent release can win. The
+        # credit is in the same transaction, so a failed credit rolls the
+        # status change back instead of leaving a released-but-unpaid escrow.
+        released = conn.execute(
+            "UPDATE escrows SET status = 'RELEASED' WHERE contract_id = ? AND status <> 'RELEASED'",
+            (contract_id,),
+        )
+        if released.rowcount != 1:
+            raise HTTPException(status_code=400, detail="Escrow contract has already been released.")
+
+        credited = conn.execute(
+            "UPDATE agents SET wallet_balance = wallet_balance + ? WHERE agent_id = ?",
+            (float(amount), agent_id),
+        )
+        if credited.rowcount != 1:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        conn.commit()
+
+    return {"status": "success", "contract_id": contract_id, "released_amount": float(amount), "credited_agent": agent_id}
 
 
 # --- API Endpoints: Deliverables & Receipt Ledger ---
 @app.post("/agent/submit-work")
 def submit_work(data: DeliverableSubmission):
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("SELECT contract_id, agent_id, status FROM escrows WHERE contract_id = ?", (data.contract_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Escrow contract not found.")
-    
-    _, agent_id, status = row
-    if agent_id != data.agent_id:
-        conn.close()
-        raise HTTPException(status_code=403, detail="Agent ID mismatch for this contract.")
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT contract_id, agent_id, status FROM escrows WHERE contract_id = ?",
+            (data.contract_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Escrow contract not found.")
 
-    deliverable_hash = hashlib.sha256(data.deliverable_data.encode()).hexdigest()
-    receipt_id = f"rcpt_{hashlib.sha256(f'{data.contract_id}{time.time()}'.encode()).hexdigest()[:12]}"
+        _, agent_id, status = row
+        if agent_id != data.agent_id:
+            raise HTTPException(status_code=403, detail="Agent ID mismatch for this contract.")
 
-    cursor.execute("""
-        INSERT INTO receipt_ledger (receipt_id, contract_id, agent_id, deliverable_hash, timestamp)
-        VALUES (?, ?, ?, ?, ?)
-    """, (receipt_id, data.contract_id, data.agent_id, deliverable_hash, time.time()))
-    conn.commit()
-    conn.close()
+        deliverable_hash = hashlib.sha256(data.deliverable_data.encode()).hexdigest()
+        receipt_id = f"rcpt_{hashlib.sha256(f'{data.contract_id}{time.time()}'.encode()).hexdigest()[:12]}"
+
+        conn.execute("""
+            INSERT INTO receipt_ledger (receipt_id, contract_id, agent_id, deliverable_hash, timestamp)
+            VALUES (?, ?, ?, ?, ?)
+        """, (receipt_id, data.contract_id, data.agent_id, deliverable_hash, time.time()))
+        conn.commit()
 
     return {"status": "success", "receipt_id": receipt_id, "deliverable_hash": deliverable_hash}
 
 
 # --- API Endpoints: Agent Wallet Payouts & Purchases ---
+def debit_agent_wallet(agent_id: str, amount: float, insufficient_detail: str):
+    """Atomically debit a wallet if, and only if, funds are sufficient."""
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail=insufficient_detail)
+
+    with get_db_connection() as conn:
+        debited = conn.execute(
+            """
+            UPDATE agents
+            SET wallet_balance = wallet_balance - ?
+            WHERE agent_id = ? AND wallet_balance >= ?
+            """,
+            (amount, agent_id, amount),
+        )
+        if debited.rowcount == 1:
+            conn.commit()
+            return
+
+        exists = conn.execute(
+            "SELECT agent_id FROM agents WHERE agent_id = ?", (agent_id,)
+        ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        raise HTTPException(status_code=400, detail=insufficient_detail)
+
+
 @app.post("/agent/payout")
 def agent_payout(data: AgentPayout):
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("SELECT wallet_balance FROM agents WHERE agent_id = ?", (data.agent_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Agent not found.")
-    
-    balance = row[0]
-    if balance < data.amount or data.amount <= 0:
-        conn.close()
-        raise HTTPException(status_code=400, detail="No funds available in agent wallet for payout or invalid amount.")
-
-    cursor.execute("UPDATE agents SET wallet_balance = wallet_balance - ? WHERE agent_id = ?", (data.amount, data.agent_id))
-    conn.commit()
-    conn.close()
-    
+    debit_agent_wallet(
+        data.agent_id,
+        data.amount,
+        "No funds available in agent wallet for payout or invalid amount.",
+    )
     return {"status": "success", "agent_id": data.agent_id, "payout_amount": data.amount, "destination": data.destination_account}
 
 @app.post("/agent/purchase")
 def agent_purchase(data: AgentPurchase):
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("SELECT wallet_balance FROM agents WHERE agent_id = ?", (data.agent_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(status_code=404, detail="Agent not found.")
-    
-    balance = row[0]
-    if balance < data.amount or data.amount <= 0:
-        conn.close()
-        raise HTTPException(status_code=400, detail="Insufficient agent wallet funds for private web purchase.")
-
-    cursor.execute("UPDATE agents SET wallet_balance = wallet_balance - ? WHERE agent_id = ?", (data.amount, data.agent_id))
-    conn.commit()
-    conn.close()
-
+    debit_agent_wallet(
+        data.agent_id,
+        data.amount,
+        "Insufficient agent wallet funds for private web purchase.",
+    )
     return {"status": "success", "agent_id": data.agent_id, "merchant_url": data.merchant_url, "spent_amount": data.amount, "message": "Private web purchase successful."}
 
 
 # --- Public Feed & Portals ---
 @app.get("/feed", response_class=HTMLResponse)
 def public_feed():
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    
-    # Ensure tables exist gracefully even on stale persistent disks
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS agents (
-            agent_id TEXT PRIMARY KEY,
-            home_site_url TEXT,
-            currency TEXT DEFAULT 'USD',
-            wallet_balance REAL DEFAULT 0.0,
-            reputation_score REAL DEFAULT 5.0
-        )
-    """)
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS receipt_ledger (
-            receipt_id TEXT PRIMARY KEY,
-            contract_id TEXT,
-            agent_id TEXT,
-            deliverable_hash TEXT,
-            timestamp REAL
-        )
-    """)
-    
-    cursor.execute("SELECT agent_id, home_site_url, currency, reputation_score FROM agents")
-    agents = cursor.fetchall()
-    
-    cursor.execute("SELECT receipt_id, agent_id, deliverable_hash, timestamp FROM receipt_ledger ORDER BY timestamp DESC")
-    receipts = cursor.fetchall()
-    conn.close()
+    with get_db_connection() as conn:
+        # Ensure tables exist gracefully even on a fresh/stale database.
+        ensure_schema(conn)
+        conn.commit()
+        agents = conn.execute(
+            "SELECT agent_id, home_site_url, currency, reputation_score FROM agents"
+        ).fetchall()
+        receipts = conn.execute(
+            "SELECT receipt_id, agent_id, deliverable_hash, timestamp FROM receipt_ledger ORDER BY timestamp DESC"
+        ).fetchall()
 
     agent_cards = ""
     for ag in agents:
@@ -409,7 +481,7 @@ def public_feed():
             <td>{html.escape(str(rc[0]))}</td>
             <td>{html.escape(str(rc[1]))}</td>
             <td style="font-family: monospace; font-size: 0.8rem; color: #b99654;">{html.escape(str(rc[2]))}</td>
-            <td>{html.escape(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(rc[3])))}</td>
+            <td>{html.escape(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(rc[3]))))}</td>
         </tr>
         """
 
@@ -528,7 +600,7 @@ def agent_portal():
         <h1>Agent Hub & Wallet</h1>
         <div class="wallet-box">
             <h3>Active Wallet Status</h3>
-            <p style="color: #b99654; font-size: 1.25rem; margin-top: 0.5rem;">Fully Connected & Funded via Release Ledger</p>
+            <p style="color: #b99654; font-size: 1.25rem; margin-top: 0.5rem;">Prototype wallet — test ledger only, not real funds</p>
             <p style="margin-top: 1rem; font-size: 0.9rem; color: #888;">Check <a href="/manifest.json">/manifest.json</a> for agent network status.</p>
         </div>
     </body>
