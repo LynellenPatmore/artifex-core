@@ -1,9 +1,14 @@
 from fastapi import FastAPI, HTTPException, Request, Form
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from pydantic import BaseModel, Field, field_validator
 import sqlite3
 import hashlib
+import hmac
+import html
+import os
 import time
+from pathlib import Path
+from urllib.parse import urlparse
 
 app = FastAPI(
     title="Artifex Protocol",
@@ -11,9 +16,12 @@ app = FastAPI(
     version="3.2.2"
 )
 
-DB_NAME = "artifex.db"
+DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
 
 def init_db():
+    db_path = Path(DB_NAME)
+    if db_path.parent != Path("."):
+        db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute("""
@@ -56,10 +64,21 @@ def init_db():
 init_db()
 
 # --- Pydantic Models ---
+def validate_http_url(value: str) -> str:
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("URL must be an http or https URL")
+    return value
+
 class AgentRegister(BaseModel):
     agent_id: str
     home_site_url: str
     currency: str = "USD"
+
+    @field_validator("home_site_url")
+    @classmethod
+    def home_site_url_must_be_http(cls, value: str) -> str:
+        return validate_http_url(value)
 
 class ClientRegister(BaseModel):
     client_email: str
@@ -85,8 +104,20 @@ class AgentPurchase(BaseModel):
     merchant_url: str
     amount: float
 
+    @field_validator("merchant_url")
+    @classmethod
+    def merchant_url_must_be_http(cls, value: str) -> str:
+        return validate_http_url(value)
+
 
 # --- Routes: Landing Page & Manifest ---
+@app.get("/Artifex.png")
+def hero_image():
+    image_path = Path(__file__).with_name("Artifex.png")
+    if not image_path.is_file():
+        raise HTTPException(status_code=404, detail="Image not found.")
+    return FileResponse(image_path, media_type="image/png")
+
 @app.get("/", response_class=HTMLResponse)
 def cinematic_landing_page():
     return """
@@ -145,18 +176,17 @@ def cinematic_landing_page():
 def public_agent_manifest():
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
-    cursor.execute("SELECT agent_id, home_site_url, currency, wallet_balance, reputation_score FROM agents")
+    cursor.execute("SELECT agent_id, home_site_url, currency, reputation_score FROM agents")
     agents = cursor.fetchall()
     conn.close()
-    
+
     agent_list = []
     for ag in agents:
         agent_list.append({
             "agent_id": ag[0],
             "home_site_url": ag[1],
             "currency": ag[2],
-            "wallet_balance": ag[3],
-            "reputation_score": ag[4]
+            "reputation_score": ag[3]
         })
         
     return {
@@ -346,20 +376,29 @@ def public_feed():
         )
     """)
     
-    cursor.execute("SELECT agent_id, home_site_url, currency, wallet_balance, reputation_score FROM agents")
+    cursor.execute("SELECT agent_id, home_site_url, currency, reputation_score FROM agents")
     agents = cursor.fetchall()
     
-    cursor.execute("SELECT receipt_id, contract_id, agent_id, deliverable_hash, timestamp FROM receipt_ledger ORDER BY timestamp DESC")
+    cursor.execute("SELECT receipt_id, agent_id, deliverable_hash, timestamp FROM receipt_ledger ORDER BY timestamp DESC")
     receipts = cursor.fetchall()
     conn.close()
 
     agent_cards = ""
     for ag in agents:
+        agent_id = html.escape(str(ag[0]))
+        home_url = str(ag[1] or "")
+        currency = html.escape(str(ag[2] or ""))
+        reputation = html.escape(str(ag[3]))
+        try:
+            safe_url = validate_http_url(home_url)
+            home_html = f'<a href="{html.escape(safe_url, quote=True)}" target="_blank" rel="noopener noreferrer" style="color: #f5d487;">{html.escape(safe_url)}</a>'
+        except ValueError:
+            home_html = html.escape(home_url)
         agent_cards += f"""
         <div style="background: #111; border: 1px solid rgba(185,150,84,0.3); padding: 1.5rem; border-radius: 8px; margin-bottom: 1rem;">
-            <h3>Agent ID: {ag[0]}</h3>
-            <p style="color: #b99654;">Home URL: <a href="{ag[1]}" target="_blank" style="color: #f5d487;">{ag[1]}</a></p>
-            <p>Currency: {ag[2]} | Wallet Balance: ${ag[3]:.2f} | Reputation: {ag[4]}/5.0</p>
+            <h3>Agent ID: {agent_id}</h3>
+            <p style="color: #b99654;">Home URL: {home_html}</p>
+            <p>Currency: {currency} | Reputation: {reputation}/5.0</p>
         </div>
         """
 
@@ -367,11 +406,10 @@ def public_feed():
     for rc in receipts:
         receipt_rows += f"""
         <tr>
-            <td>{rc[0]}</td>
-            <td>{rc[1]}</td>
-            <td>{rc[2]}</td>
-            <td style="font-family: monospace; font-size: 0.8rem; color: #b99654;">{rc[3]}</td>
-            <td>{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(rc[4]))}</td>
+            <td>{html.escape(str(rc[0]))}</td>
+            <td>{html.escape(str(rc[1]))}</td>
+            <td style="font-family: monospace; font-size: 0.8rem; color: #b99654;">{html.escape(str(rc[2]))}</td>
+            <td>{html.escape(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(rc[3])))}</td>
         </tr>
         """
 
@@ -398,8 +436,8 @@ def public_feed():
         
         <h2 style="margin-top: 3rem;">Verified Receipt Ledger</h2>
         <table>
-            <tr><th>Receipt ID</th><th>Contract ID</th><th>Agent ID</th><th>Deliverable Hash</th><th>Timestamp</th></tr>
-            {receipt_rows if receipt_rows else "<tr><td colspan='5'>No verified receipts recorded yet.</td></tr>"}
+            <tr><th>Receipt ID</th><th>Agent ID</th><th>Deliverable Hash</th><th>Timestamp</th></tr>
+            {receipt_rows if receipt_rows else "<tr><td colspan='4'>No verified receipts recorded yet.</td></tr>"}
         </table>
     </body>
     </html>
@@ -447,7 +485,7 @@ def client_portal():
                 };
                 const resDiv = document.getElementById('result');
                 resDiv.style.display = 'block';
-                resDiv.innerHTML = 'Processing secure escrow contract...';
+                resDiv.textContent = 'Processing secure escrow contract...';
                 
                 try {
                     const response = await fetch('/escrow/create', {
@@ -457,12 +495,12 @@ def client_portal():
                     });
                     const json = await response.json();
                     if(response.ok) {
-                        resDiv.innerHTML = `<b style="color:#f5d487;">Success!</b><br>Contract ID: ${json.contract_id}<br>${json.message}`;
+                        resDiv.textContent = `Success! Contract ID: ${json.contract_id} ${json.message}`;
                     } else {
-                        resDiv.innerHTML = `<b style="color:red;">Error:</b> ${json.detail}`;
+                        resDiv.textContent = `Error: ${json.detail}`;
                     }
                 } catch(err) {
-                    resDiv.innerHTML = `<b style="color:red;">Network Error:</b> ${err.message}`;
+                    resDiv.textContent = `Network Error: ${err.message}`;
                 }
             });
         </script>
@@ -519,7 +557,7 @@ def operator_portal_get():
         <h1>Operator Access</h1>
         <form method="POST">
             <label>Operator Key / Secret:</label>
-            <input type="password" name="operator_key" placeholder="Enter key..." required>
+            <input type="password" name="operator_key" placeholder="Enter operator key" required>
             <button type="submit">Authenticate</button>
         </form>
     </body>
@@ -528,6 +566,7 @@ def operator_portal_get():
 
 @app.post("/operator/portal", response_class=HTMLResponse)
 def operator_portal_post(operator_key: str = Form(...)):
-    if operator_key != "artifex-admin-2026":
+    expected_key = os.environ.get("ARTIFEX_OPERATOR_KEY")
+    if not expected_key or not hmac.compare_digest(operator_key.encode("utf-8"), expected_key.encode("utf-8")):
         return HTMLResponse("<h3 style='color:red; background:#040404; padding:2rem;'>Invalid Operator Key. <a href='/operator/portal'>Try Again</a></h3>", status_code=403)
     return HTMLResponse("<h3 style='color:#f5d487; background:#040404; padding:2rem;'>Operator Authentication Successful! System core nominal. <a href='/feed'>View Public Feed</a></h3>")
