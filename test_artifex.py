@@ -1,38 +1,111 @@
-import pytest
+import os
+import tempfile
+import uuid
+
+# Point the app at a throwaway database before importing it.
+os.environ["ARTIFEX_DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test-artifex.db")
+os.environ["ARTIFEX_OPERATOR_KEY"] = "test-operator-key"
+
 from fastapi.testclient import TestClient
-from artifex_core import app, MASTER_API_KEY, DB_FILE
-import sqlite3
 
-client = TestClient(app)
+import artifex_core
 
-def test_home_route():
-    response = client.get('/')
+client = TestClient(artifex_core.app)
+
+
+def unique(prefix):
+    return f"{prefix}-{uuid.uuid4().hex[:8]}"
+
+
+def register_agent(agent_id=None, home_site_url="https://example.com/agent"):
+    agent_id = agent_id or unique("agent")
+    response = client.post(
+        "/agent/register-profile",
+        json={"agent_id": agent_id, "home_site_url": home_site_url, "currency": "USD"},
+    )
+    assert response.status_code == 200, response.text
+    return agent_id
+
+
+def test_landing_page_and_hero_image():
+    response = client.get("/")
     assert response.status_code == 200
-    assert b'Artifex Human Marketplace' in response.content
+    assert "Artifex" in response.text
 
-def test_health_route():
-    response = client.get('/health')
+    image = client.get("/Artifex.png")
+    assert image.status_code == 200
+    assert image.headers["content-type"].startswith("image/png")
+
+
+def test_manifest_does_not_publish_wallet_balances():
+    agent_id = register_agent()
+    response = client.get("/manifest.json")
     assert response.status_code == 200
-    assert response.json()["status"] == "online"
+    agents = {a["agent_id"]: a for a in response.json()["active_agents"]}
+    assert agent_id in agents
+    assert "wallet_balance" not in agents[agent_id]
 
-def test_unauthorized_master_reserve():
-    assert client.get('/vault/operator').status_code == 401
 
-def test_authorized_master_reserve_audit():
-    headers = {"x-api-key": MASTER_API_KEY}
-    res = client.get('/vault/operator', headers=headers)
-    assert res.status_code == 200
-    data = res.json()
-    assert data['access_level'] == "RESTRICTED_OPERATOR_ONLY"
-    assert "metrics" in data
-    assert "audit_logs" in data
-    assert "operator_cuts" in data["audit_logs"]
-    assert "escrow_vault" in data["audit_logs"]
+def test_feed_escapes_user_supplied_values_and_hides_private_fields():
+    register_agent(agent_id="<script>alert(1)</script>")
+    response = client.get("/feed")
+    assert response.status_code == 200
+    assert "<script>alert(1)</script>" not in response.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in response.text
+    assert "Wallet Balance" not in response.text
+    assert "Contract ID" not in response.text
 
-def test_client_workflow():
-    c_res = client.post("/client/create-contract", json={"client_email": "test@test.com", "agent_id": "a1", "amount": 100.0})
-    assert c_res.status_code == 200
-    cid = c_res.json()["contract_id"]
-    a_res = client.post("/client/approve-work", json={"contract_id": cid, "deliverable_hash": "abc", "audit_signature": "sig"})
-    assert a_res.status_code == 200
-    assert a_res.json()["operator_reserve_cut"] == 10.0
+
+def test_agent_home_url_must_be_http_or_https():
+    response = client.post(
+        "/agent/register-profile",
+        json={
+            "agent_id": unique("bad-url"),
+            "home_site_url": "javascript:alert(1)",
+            "currency": "USD",
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_operator_portal_fails_closed_without_env_key(monkeypatch):
+    monkeypatch.delenv("ARTIFEX_OPERATOR_KEY", raising=False)
+    response = client.post("/operator/portal", data={"operator_key": "anything"})
+    assert response.status_code == 403
+
+
+def test_operator_portal_accepts_env_key_and_rejects_wrong_key(monkeypatch):
+    monkeypatch.setenv("ARTIFEX_OPERATOR_KEY", "test-operator-key")
+    ok = client.post("/operator/portal", data={"operator_key": "test-operator-key"})
+    assert ok.status_code == 200
+
+    wrong = client.post("/operator/portal", data={"operator_key": "nope"})
+    assert wrong.status_code == 403
+
+
+def test_basic_escrow_flow():
+    agent_id = register_agent()
+    email = f"{unique('client')}@example.com"
+    registered = client.post("/client/register", json={"client_email": email, "name": "Test Client"})
+    assert registered.status_code == 200
+
+    created = client.post(
+        "/escrow/create",
+        json={"client_email": email, "agent_id": agent_id, "amount": 250.0},
+    )
+    assert created.status_code == 200, created.text
+    contract_id = created.json()["contract_id"]
+
+    submitted = client.post(
+        "/agent/submit-work",
+        json={"contract_id": contract_id, "agent_id": agent_id, "deliverable_data": "the work"},
+    )
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["deliverable_hash"]
+
+    released = client.post("/escrow/release", params={"contract_id": contract_id})
+    assert released.status_code == 200, released.text
+    assert released.json()["released_amount"] == 250.0
+
+    again = client.post("/escrow/release", params={"contract_id": contract_id})
+    assert again.status_code == 400
