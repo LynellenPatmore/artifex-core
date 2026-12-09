@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.4.0"
+    version="3.4.1"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -917,7 +917,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.4.0",
+        "version": "3.4.1",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -1620,13 +1620,15 @@ def client_portal():
             input, button { padding: 0.75rem; border-radius: 4px; border: 1px solid #333; background: #040404; color: #fff; }
             button { background: linear-gradient(135deg, #f5d487 0%, #b99654 100%); color: #040404; font-weight: bold; cursor: pointer; border: none; }
             a { color: #f5d487; display: inline-block; margin-bottom: 1rem; text-decoration: none; }
-            #result { margin-top: 1rem; padding: 1rem; background: #1a1a1a; border-radius: 4px; display: none; }
+            button:disabled { opacity: 0.6; cursor: wait; }
+            #result { margin-bottom: 1rem; padding: 1rem; background: #1a1a1a; border: 1px solid rgba(245,212,135,0.6); border-radius: 4px; display: none; }
         </style>
     </head>
     <body>
         <a href="/">&larr; Back to Home</a>
         <h1>Client Portal</h1>
         <p>Human/client accounts use test credits only. No real funds are held.</p>
+        <div id="result" role="status" aria-live="polite" tabindex="-1"></div>
 
         <form id="registerForm">
             <h2>Create account</h2>
@@ -1636,7 +1638,7 @@ def client_portal():
             <input type="email" id="register_email" autocomplete="email" required>
             <label>Password (at least 12 characters):</label>
             <input type="password" id="register_password" autocomplete="new-password" minlength="12" required>
-            <button type="submit">Register</button>
+            <button type="submit" id="registerButton">Register</button>
         </form>
 
         <form id="loginForm">
@@ -1645,7 +1647,7 @@ def client_portal():
             <input type="email" id="login_email" autocomplete="email" required>
             <label>Password:</label>
             <input type="password" id="login_password" autocomplete="current-password" required>
-            <button type="submit">Log in</button>
+            <button type="submit" id="loginButton">Log in</button>
             <button type="button" id="logoutButton">Log out</button>
         </form>
 
@@ -1655,9 +1657,8 @@ def client_portal():
             <input type="text" id="agent_id" placeholder="agent-node-01" required>
             <label>Escrow Amount ($):</label>
             <input type="number" step="0.01" min="0.01" id="amount" placeholder="100.00" required>
-            <button type="submit">Create Test-Credit Escrow</button>
+            <button type="submit" id="escrowButton">Create Test-Credit Escrow</button>
         </form>
-        <div id="result"></div>
 
         <script>
             // Keep the session token in memory only for this page view.
@@ -1666,6 +1667,17 @@ def client_portal():
             function show(message) {
                 resDiv.style.display = 'block';
                 resDiv.textContent = message;
+                resDiv.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                resDiv.focus({ preventScroll: true });
+            }
+            function setPending(button, pendingText) {
+                const originalText = button.textContent;
+                button.disabled = true;
+                button.textContent = pendingText;
+                return function() {
+                    button.disabled = false;
+                    button.textContent = originalText;
+                };
             }
             async function postJson(path, data, authenticated) {
                 const headers = { 'Content-Type': 'application/json' };
@@ -1673,44 +1685,80 @@ def client_portal():
                     if (!clientToken) throw new Error('Log in first.');
                     headers['Authorization'] = 'Bearer ' + clientToken;
                 }
-                const response = await fetch(path, {
-                    method: 'POST', headers: headers, body: JSON.stringify(data)
-                });
-                const json = await response.json();
-                if (!response.ok) throw new Error(json.detail || 'Request failed.');
+                let response;
+                try {
+                    response = await fetch(path, {
+                        method: 'POST', headers: headers, body: JSON.stringify(data)
+                    });
+                } catch (err) {
+                    throw new Error('Could not reach Artifex. Check your connection and try again.');
+                }
+                const text = await response.text();
+                let json = {};
+                if (text) {
+                    try { json = JSON.parse(text); } catch (err) { json = {}; }
+                }
+                if (!response.ok) {
+                    let detail = json.detail;
+                    if (Array.isArray(detail)) {
+                        detail = detail.map(function(item) { return item.msg || 'Invalid input.'; }).join(' ');
+                    }
+                    throw new Error(detail || 'Request failed (HTTP ' + response.status + ').');
+                }
                 return json;
             }
             document.getElementById('registerForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
+                const restoreButton = setPending(document.getElementById('registerButton'), 'Creating account…');
+                const email = document.getElementById('register_email').value;
+                show('Creating account…');
                 try {
                     const json = await postJson('/client/register', {
                         name: document.getElementById('register_name').value,
-                        client_email: document.getElementById('register_email').value,
+                        client_email: email,
                         password: document.getElementById('register_password').value
                     }, false);
-                    show('Account created for ' + json.client_email + '. Log in to continue.');
-                } catch(err) { show('Error: ' + err.message); }
+                    document.getElementById('register_password').value = '';
+                    document.getElementById('login_email').value = json.client_email || email;
+                    show('Account created for ' + (json.client_email || email) + '. Next step: log in below.');
+                    document.getElementById('loginForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    document.getElementById('login_password').focus({ preventScroll: true });
+                } catch(err) {
+                    document.getElementById('register_password').value = '';
+                    show('Error: ' + err.message);
+                } finally { restoreButton(); }
             });
             document.getElementById('loginForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
+                const restoreButton = setPending(document.getElementById('loginButton'), 'Logging in…');
+                show('Logging in…');
                 try {
                     const json = await postJson('/client/login', {
                         client_email: document.getElementById('login_email').value,
                         password: document.getElementById('login_password').value
                     }, false);
                     clientToken = json.access_token;
+                    document.getElementById('login_password').value = '';
                     show('Logged in as ' + json.client_email + '.');
-                } catch(err) { show('Error: ' + err.message); }
+                } catch(err) {
+                    document.getElementById('login_password').value = '';
+                    show('Error: ' + err.message);
+                } finally { restoreButton(); }
             });
             document.getElementById('logoutButton').addEventListener('click', async function() {
+                const restoreButton = setPending(document.getElementById('logoutButton'), 'Logging out…');
+                show('Logging out…');
                 try {
                     await postJson('/client/logout', {}, true);
                     clientToken = null;
                     show('Logged out.');
                 } catch(err) { show('Error: ' + err.message); }
+                finally { restoreButton(); }
             });
             document.getElementById('escrowForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
+                const restoreButton = setPending(document.getElementById('escrowButton'), 'Creating escrow…');
+                show('Creating escrow…');
                 try {
                     const json = await postJson('/escrow/create', {
                         agent_id: document.getElementById('agent_id').value,
@@ -1718,6 +1766,7 @@ def client_portal():
                     }, true);
                     show('Success! Contract ID: ' + json.contract_id + ' ' + json.message);
                 } catch(err) { show('Error: ' + err.message); }
+                finally { restoreButton(); }
             });
         </script>
     </body>

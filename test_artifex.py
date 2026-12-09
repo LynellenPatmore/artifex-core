@@ -817,3 +817,30 @@ def test_openapi_declares_security_schemes_on_protected_routes():
     description = escrow_create.get("description", "")
     assert "Client authentication is required" in description
     assert "test-credit" in description
+
+
+def test_client_portal_feedback_is_visible_and_immediate():
+    response = client.get("/client/portal")
+    assert response.status_code == 200
+    html = response.text
+    # Status feedback sits above the register form, not below every form.
+    assert 'id="result" role="status" aria-live="polite"' in html
+    assert html.index('id="result"') < html.index('id="registerForm"')
+    # Pending feedback hooks for each action.
+    for hook in (
+        "Creating account…",
+        "Logging in…",
+        "Logging out…",
+        "Creating escrow…",
+        "setPending(document.getElementById('registerButton')",
+        "button.disabled = true",
+        "scrollIntoView",
+    ):
+        assert hook in html, hook
+    # Register success clears the password, prefills login, and says next step.
+    assert "document.getElementById('register_password').value = ''" in html
+    assert "document.getElementById('login_email').value" in html
+    assert "Next step: log in below." in html
+    # Non-JSON / network failures still produce visible feedback.
+    assert "Could not reach Artifex." in html
+    assert "response.text()" in html
