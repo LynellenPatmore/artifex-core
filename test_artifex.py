@@ -782,6 +782,7 @@ def test_openapi_declares_security_schemes_on_protected_routes():
         ("/operator/agents/{agent_id}/claim-token", "post"),
         ("/operator/test-credits", "post"),
         ("/escrow/release", "post"),
+        ("/operator/escrows/{contract_id}/refund", "post"),
     ]
     for path, method in operator_routes:
         operation = paths[path][method]
@@ -796,6 +797,7 @@ def test_openapi_declares_security_schemes_on_protected_routes():
         ("/agent/submit-work", "post"),
         ("/agent/payout", "post"),
         ("/agent/purchase", "post"),
+        ("/agent/escrows/{contract_id}/cancel", "post"),
     ]
     for path, method in agent_routes:
         operation = paths[path][method]
@@ -809,6 +811,7 @@ def test_openapi_declares_security_schemes_on_protected_routes():
         ("/client/escrows", "get"),
         ("/client/escrows/{contract_id}/approve", "post"),
         ("/client/escrows/{contract_id}/request-revision", "post"),
+        ("/client/escrows/{contract_id}/cancel", "post"),
         ("/escrow/create", "post"),
     ]
     for path, method in client_routes:
@@ -1193,7 +1196,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.5.0"
+    assert spec["info"]["version"] == "3.6.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1203,3 +1206,330 @@ def test_client_portal_jobs_approval_revision_hooks():
     release_description = spec["paths"]["/escrow/release"]["post"]["description"]
     assert "Operator override" in release_description
     assert "until client approval exists" not in release_description
+
+
+# --- Phase 2 cancel/refund tests ---
+
+def ledger_balance(account_id):
+    with artifex_core.get_db_connection() as conn:
+        return artifex_core.derived_balance_minor(conn, account_id)
+
+
+def test_client_cancel_before_submission_refunds_in_full_no_fee():
+    agent_id, agent_token = register_agent()
+    _, client_token = register_client()
+    # Above the $200 fee threshold, to prove no fee is taken on cancel.
+    contract_id = create_escrow(client_token, agent_id, 250.0)
+    assert ledger_balance(f"escrow:{contract_id}") == 25000
+
+    cancelled = client.post(
+        f"/client/escrows/{contract_id}/cancel",
+        json={"reason": "  Changed my mind.  "},
+        headers=auth(client_token),
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    body = cancelled.json()
+    assert body["escrow_status"] == "CANCELLED"
+    assert body["amount_minor"] == 25000
+    assert body["refund_amount_minor"] == 25000
+    assert body["fee_minor"] == 0
+    assert body["actor"] == "client"
+    assert body["cancelled_by"] == "client"
+    assert body["refunded_by"] == "client"
+    assert body["reason"] == "Changed my mind."
+    assert "test credits only" in body["ledger"]
+
+    # Ledger reversal balances: escrow back to zero, agent never paid,
+    # vault took nothing.
+    assert ledger_balance(f"escrow:{contract_id}") == 0
+    assert ledger_balance(f"agent:{agent_id}") == 0
+    assert ledger_balance("vault:USD") >= 0
+    wallet = client.get(f"/agent/wallet/{agent_id}", headers=auth(agent_token))
+    assert wallet.json()["balance_minor"] == 0
+    history = client.get(
+        f"/agent/wallet/{agent_id}/history", headers=auth(agent_token)
+    )
+    assert history.json()["entries"] == []
+
+    listed = own_escrow(client_token, contract_id)
+    assert listed["status"] == "CANCELLED"
+    assert listed["cancelled_by"] == "client"
+    assert listed["cancelled_at"] is not None
+    assert listed["cancel_reason"] == "Changed my mind."
+    assert listed["refunded_by"] == "client"
+    assert listed["refund_amount_minor"] == 25000
+    assert listed["fee_minor"] == 0
+    assert listed["net_minor"] == 0
+
+    # Duplicate cancel/refund/release/submit can never double-refund or pay.
+    assert client.post(
+        f"/client/escrows/{contract_id}/cancel", headers=auth(client_token)
+    ).status_code == 409
+    assert client.post(
+        f"/agent/escrows/{contract_id}/cancel", headers=auth(agent_token)
+    ).status_code == 409
+    assert client.post(
+        f"/operator/escrows/{contract_id}/refund", headers=OPERATOR
+    ).status_code == 409
+    assert client.post(
+        "/escrow/release", params={"contract_id": contract_id}, headers=OPERATOR
+    ).status_code == 409
+    assert submit_work(agent_token, agent_id, contract_id).status_code == 409
+    assert ledger_balance(f"escrow:{contract_id}") == 0
+    assert ledger_balance(f"agent:{agent_id}") == 0
+
+
+def test_agent_decline_before_submission_refunds_in_full():
+    agent_id, agent_token = register_agent()
+    _, other_agent_token = register_agent()
+    _, client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, 100.0)
+
+    # Wrong agent cannot decline someone else's job.
+    assert client.post(
+        f"/agent/escrows/{contract_id}/cancel",
+        headers=auth(other_agent_token),
+    ).status_code == 403
+    assert own_escrow(client_token, contract_id)["status"] == "FUNDED_ESCROW"
+
+    declined = client.post(
+        f"/agent/escrows/{contract_id}/cancel",
+        json={"reason": "Not a fit for me."},
+        headers=auth(agent_token),
+    )
+    assert declined.status_code == 200, declined.text
+    body = declined.json()
+    assert body["escrow_status"] == "CANCELLED"
+    assert body["refund_amount_minor"] == 10000
+    assert body["fee_minor"] == 0
+    assert body["actor"] == "agent"
+    assert body["cancelled_by"] == "agent"
+    assert body["refunded_by"] == "agent"
+
+    listed = own_escrow(client_token, contract_id)
+    assert listed["status"] == "CANCELLED"
+    assert listed["cancelled_by"] == "agent"
+    assert listed["cancel_reason"] == "Not a fit for me."
+    assert ledger_balance(f"escrow:{contract_id}") == 0
+    assert ledger_balance(f"agent:{agent_id}") == 0
+
+
+def test_cancel_authorization_and_cross_role_rejection():
+    agent_id, agent_token = register_agent()
+    _, client_token = register_client()
+    _, other_client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, 50.0)
+
+    # Other client: privacy-preserving 404, same as nonexistent.
+    assert client.post(
+        f"/client/escrows/{contract_id}/cancel",
+        headers=auth(other_client_token),
+    ).status_code == 404
+    assert client.post(
+        "/client/escrows/ctx_doesnotexist/cancel",
+        headers=auth(client_token),
+    ).status_code == 404
+    # Unauthenticated and cross-role credentials cannot act as client.
+    assert client.post(
+        f"/client/escrows/{contract_id}/cancel"
+    ).status_code == 401
+    assert client.post(
+        f"/client/escrows/{contract_id}/cancel", headers=auth(agent_token)
+    ).status_code == 401
+    assert client.post(
+        f"/client/escrows/{contract_id}/cancel", headers=OPERATOR
+    ).status_code == 401
+    # Client token / operator key cannot act as agent.
+    assert client.post(
+        f"/agent/escrows/{contract_id}/cancel", headers=auth(client_token)
+    ).status_code == 401
+    assert client.post(
+        f"/agent/escrows/{contract_id}/cancel", headers=OPERATOR
+    ).status_code == 401
+    assert client.post(
+        f"/agent/escrows/{contract_id}/cancel"
+    ).status_code == 401
+    # Only the operator key refunds as operator.
+    assert client.post(
+        f"/operator/escrows/{contract_id}/refund", headers=auth(client_token)
+    ).status_code == 403
+    assert client.post(
+        f"/operator/escrows/{contract_id}/refund", headers=auth(agent_token)
+    ).status_code == 403
+    assert client.post(
+        f"/operator/escrows/{contract_id}/refund"
+    ).status_code == 403
+    # Nothing moved.
+    assert own_escrow(client_token, contract_id)["status"] == "FUNDED_ESCROW"
+    assert ledger_balance(f"escrow:{contract_id}") == 5000
+
+
+def test_no_unilateral_cancel_after_submission_or_revision():
+    agent_id, agent_token = register_agent()
+    _, client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, 250.0)
+    assert submit_work(agent_token, agent_id, contract_id).status_code == 200
+
+    for path, headers in (
+        (f"/client/escrows/{contract_id}/cancel", auth(client_token)),
+        (f"/agent/escrows/{contract_id}/cancel", auth(agent_token)),
+    ):
+        rejected = client.post(path, headers=headers)
+        assert rejected.status_code == 409, rejected.text
+        assert "already been submitted" in rejected.json()["detail"]
+        assert "operator" in rejected.json()["detail"]
+
+    revised = client.post(
+        f"/client/escrows/{contract_id}/request-revision",
+        json={"note": "Please change it."}, headers=auth(client_token),
+    )
+    assert revised.status_code == 200, revised.text
+    assert client.post(
+        f"/client/escrows/{contract_id}/cancel", headers=auth(client_token)
+    ).status_code == 409
+    assert client.post(
+        f"/agent/escrows/{contract_id}/cancel", headers=auth(agent_token)
+    ).status_code == 409
+    assert own_escrow(client_token, contract_id)["status"] == "REVISION_REQUESTED"
+    assert ledger_balance(f"escrow:{contract_id}") == 25000
+    assert ledger_balance(f"agent:{agent_id}") == 0
+
+
+def test_operator_refund_from_submitted_full_amount_actor_recorded():
+    agent_id, agent_token = register_agent()
+    _, client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, 250.0)
+    assert submit_work(agent_token, agent_id, contract_id).status_code == 200
+    vault_before = ledger_balance("vault:USD")
+
+    refunded = client.post(
+        f"/operator/escrows/{contract_id}/refund",
+        json={"reason": "Dispute settled by operator."},
+        headers=OPERATOR,
+    )
+    assert refunded.status_code == 200, refunded.text
+    body = refunded.json()
+    assert body["escrow_status"] == "REFUNDED"
+    assert body["amount_minor"] == 25000
+    assert body["refund_amount_minor"] == 25000
+    assert body["fee_minor"] == 0
+    assert body["actor"] == "operator"
+    assert body["refunded_by"] == "operator"
+    # Operator refund never pretends either party cancelled/consented.
+    assert body["cancelled_by"] is None
+
+    listed = own_escrow(client_token, contract_id)
+    assert listed["status"] == "REFUNDED"
+    assert listed["refunded_by"] == "operator"
+    assert listed["refunded_at"] is not None
+    assert listed["refund_reason"] == "Dispute settled by operator."
+    assert listed["refund_amount_minor"] == 25000
+    assert listed["cancelled_by"] is None
+    assert listed["cancelled_at"] is None
+    assert listed["fee_minor"] == 0
+
+    assert ledger_balance(f"escrow:{contract_id}") == 0
+    assert ledger_balance(f"agent:{agent_id}") == 0
+    assert ledger_balance("vault:USD") == vault_before
+
+    # No double refund, no release/approve after refund.
+    assert client.post(
+        f"/operator/escrows/{contract_id}/refund", headers=OPERATOR
+    ).status_code == 409
+    assert client.post(
+        f"/client/escrows/{contract_id}/cancel", headers=auth(client_token)
+    ).status_code == 409
+    assert client.post(
+        f"/client/escrows/{contract_id}/approve", headers=auth(client_token)
+    ).status_code == 409
+    assert ledger_balance(f"escrow:{contract_id}") == 0
+
+
+def test_operator_refund_released_or_missing_rejected():
+    agent_id, agent_token = register_agent()
+    _, client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, 100.0)
+    assert submit_work(agent_token, agent_id, contract_id).status_code == 200
+    approved = client.post(
+        f"/client/escrows/{contract_id}/approve", headers=auth(client_token)
+    )
+    assert approved.status_code == 200, approved.text
+
+    assert client.post(
+        f"/operator/escrows/{contract_id}/refund", headers=OPERATOR
+    ).status_code == 409
+    assert client.post(
+        f"/client/escrows/{contract_id}/cancel", headers=auth(client_token)
+    ).status_code == 409
+    assert client.post(
+        f"/agent/escrows/{contract_id}/cancel", headers=auth(agent_token)
+    ).status_code == 409
+    assert client.post(
+        "/operator/escrows/ctx_doesnotexist/refund", headers=OPERATOR
+    ).status_code == 404
+    # Agent kept the approved release; nothing was clawed back.
+    wallet = client.get(f"/agent/wallet/{agent_id}", headers=auth(agent_token))
+    assert wallet.json()["balance_minor"] == 10000
+
+
+def test_cancel_reason_bounded_and_portal_cancel_hooks():
+    agent_id, _ = register_agent()
+    _, client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, 10.0)
+    assert client.post(
+        f"/client/escrows/{contract_id}/cancel",
+        json={"reason": "x" * 1001}, headers=auth(client_token),
+    ).status_code == 422
+    assert own_escrow(client_token, contract_id)["status"] == "FUNDED_ESCROW"
+
+    html = client.get("/client/portal").text
+    for hook in (
+        "Cancel job",
+        "Cancelling…",
+        "/cancel",
+        "refunded the full",
+        "no vault fee",
+        "agent will not be paid",
+        "Cancelled — refunded in full",
+        "Refunded by the operator",
+        "FUNDED_ESCROW",
+    ):
+        assert hook in html, hook
+    assert "innerHTML" not in html
+
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.6.0"
+    expected = {
+        "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
+        "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
+        "/operator/escrows/{contract_id}/refund": "OperatorKey",
+    }
+    for path, scheme in expected.items():
+        operation = spec["paths"][path]["post"]
+        assert operation.get("security") == [{scheme: []}], path
+    client_desc = spec["paths"]["/client/escrows/{contract_id}/cancel"]["post"]["description"]
+    assert "before" in client_desc and "operator" in client_desc
+
+
+def test_client_cancel_via_cookie_requires_csrf_header():
+    agent_id, _ = register_agent()
+    email, client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, 10.0)
+    logged_in = client.post(
+        "/client/login",
+        json={"client_email": email, "password": CLIENT_PASSWORD},
+    )
+    assert logged_in.status_code == 200, logged_in.text
+    try:
+        # Cookie-authenticated mutation without the CSRF header is refused.
+        assert client.post(
+            f"/client/escrows/{contract_id}/cancel", json={}
+        ).status_code == 403
+        cancelled = client.post(
+            f"/client/escrows/{contract_id}/cancel", json={},
+            headers={"X-Artifex-Request": "1"},
+        )
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["escrow_status"] == "CANCELLED"
+    finally:
+        client.cookies.clear()

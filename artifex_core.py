@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.5.0"
+    version="3.6.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -239,6 +239,19 @@ def ensure_schema(conn):
     _add_column_if_missing(conn, "escrows", "revision_note", "TEXT")
     _add_column_if_missing(conn, "escrows", "released_by", "TEXT")
     _add_column_if_missing(conn, "escrows", "released_at", number_type)
+    # Phase 2 cancel/refund audit fields. Pre-submission client/agent
+    # cancellation lands in CANCELLED; an operator dispute refund lands in
+    # REFUNDED. Both record who acted and the full refund amount; operator
+    # refunds leave cancelled_* NULL so they never imply either party
+    # consented to cancel.
+    _add_column_if_missing(conn, "escrows", "cancelled_at", number_type)
+    _add_column_if_missing(conn, "escrows", "cancelled_by", "TEXT")
+    _add_column_if_missing(conn, "escrows", "cancel_reason", "TEXT")
+    _add_column_if_missing(conn, "escrows", "refunded_at", number_type)
+    _add_column_if_missing(conn, "escrows", "refunded_by", "TEXT")
+    _add_column_if_missing(conn, "escrows", "refund_reason", "TEXT")
+    _add_column_if_missing(conn, "escrows", "refund_amount_minor", "BIGINT")
+    _add_column_if_missing(conn, "escrows", "refund_ledger_transaction_id", "TEXT")
 
 
 def _add_column_if_missing(conn, table, column, column_type):
@@ -342,11 +355,13 @@ operator_key = APIKeyHeader(
 )
 
 
-def authenticate_agent(conn, request: Request, expected_agent_id: str):
-    """Require a Bearer token belonging to expected_agent_id.
+def authenticate_agent_token(conn, request: Request):
+    """Require any valid agent Bearer token; return its agent_id.
 
-    Missing/invalid/revoked tokens get 401; a valid token for a different
-    agent gets 403. The stored hash is never returned or logged.
+    Used by routes where the assigned agent is only known from the escrow
+    row (agent cancel), so unauthenticated callers still get 401 before
+    any contract lookup. Client tokens and the operator key do not
+    authenticate here.
     """
     header = request.headers.get("authorization", "")
     scheme, _, token = header.partition(" ")
@@ -360,14 +375,24 @@ def authenticate_agent(conn, request: Request, expected_agent_id: str):
     if row is None or row[2] is not None:
         raise HTTPException(status_code=401, detail="Invalid or revoked API token.")
     credential_id, agent_id = row[0], row[1]
-    if agent_id != expected_agent_id:
-        raise HTTPException(
-            status_code=403, detail="API token does not belong to this agent."
-        )
     conn.execute(
         "UPDATE agent_credentials SET last_used_at = ? WHERE credential_id = ?",
         (_now(), credential_id),
     )
+    return credential_id, agent_id
+
+
+def authenticate_agent(conn, request: Request, expected_agent_id: str):
+    """Require a Bearer token belonging to expected_agent_id.
+
+    Missing/invalid/revoked tokens get 401; a valid token for a different
+    agent gets 403. The stored hash is never returned or logged.
+    """
+    credential_id, agent_id = authenticate_agent_token(conn, request)
+    if agent_id != expected_agent_id:
+        raise HTTPException(
+            status_code=403, detail="API token does not belong to this agent."
+        )
     return credential_id
 
 
@@ -893,6 +918,24 @@ class ClientRevisionRequest(BaseModel):
         return note
 
 
+class EscrowCancelRequest(BaseModel):
+    # Optional plain-English reason recorded for audit. Trimmed; an empty
+    # or whitespace-only reason is stored as no reason.
+    reason: str | None = None
+
+    @field_validator("reason")
+    @classmethod
+    def reason_must_be_bounded(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        reason = value.strip()
+        if not reason:
+            return None
+        if len(reason) > 1000:
+            raise ValueError("Reason must be at most 1000 characters.")
+        return reason
+
+
 class DeliverableSubmission(BaseModel):
     contract_id: str
     agent_id: str
@@ -996,7 +1039,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.5.0",
+        "version": "3.6.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -1363,6 +1406,9 @@ def list_client_escrows(request: Request,
                    e.latest_receipt_id, e.approved_at,
                    e.approved_by_client_email, e.revision_requested_at,
                    e.revision_note, e.released_by, e.released_at,
+                   e.cancelled_at, e.cancelled_by, e.cancel_reason,
+                   e.refunded_at, e.refunded_by, e.refund_reason,
+                   e.refund_amount_minor,
                    r.deliverable_hash, r.timestamp
             FROM escrows e
             LEFT JOIN receipt_ledger r ON r.receipt_id = e.latest_receipt_id
@@ -1377,9 +1423,18 @@ def list_client_escrows(request: Request,
         (contract_id, client_email, agent_id, amount, amount_minor, status,
          created_at, submitted_at, latest_receipt_id, approved_at,
          approved_by, revision_requested_at, revision_note, released_by,
-         released_at, deliverable_hash, receipt_timestamp) = row
+         released_at, cancelled_at, cancelled_by, cancel_reason,
+         refunded_at, refunded_by, refund_reason, refund_amount_minor,
+         deliverable_hash, receipt_timestamp) = row
         amount_minor = escrow_amount_minor(amount, amount_minor)
-        fee_minor = vault_fee_minor(amount_minor)
+        if status in ("CANCELLED", "REFUNDED"):
+            # No vault fee is ever taken on a cancelled/refunded job, and
+            # the agent receives nothing from it.
+            fee_minor = 0
+            net_minor = 0
+        else:
+            fee_minor = vault_fee_minor(amount_minor)
+            net_minor = amount_minor - fee_minor
         escrows.append({
             "contract_id": contract_id,
             "client_email": normalize_client_email(client_email),
@@ -1403,8 +1458,17 @@ def list_client_escrows(request: Request,
             "revision_note": revision_note,
             "released_by": released_by,
             "released_at": float(released_at) if released_at is not None else None,
+            "cancelled_at": float(cancelled_at) if cancelled_at is not None else None,
+            "cancelled_by": cancelled_by,
+            "cancel_reason": cancel_reason,
+            "refunded_at": float(refunded_at) if refunded_at is not None else None,
+            "refunded_by": refunded_by,
+            "refund_reason": refund_reason,
+            "refund_amount_minor": (
+                int(refund_amount_minor) if refund_amount_minor is not None else None
+            ),
             "fee_minor": fee_minor,
-            "net_minor": amount_minor - fee_minor,
+            "net_minor": net_minor,
             "ledger": "test credits only, not real funds",
         })
     return {"status": "success", "escrows": escrows}
@@ -1456,6 +1520,14 @@ def release_escrow_internal(conn, contract_id: str, released_by: str,
         raise HTTPException(
             status_code=released_error_status,
             detail="Escrow contract has already been released.",
+        )
+    if status in ("CANCELLED", "REFUNDED"):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Escrow contract is already {status.lower()} and refunded; "
+                "it cannot be released."
+            ),
         )
     if required_status is not None and status != required_status:
         raise HTTPException(
@@ -1613,6 +1685,225 @@ def request_client_escrow_revision(contract_id: str,
     }
 
 
+
+TERMINAL_ESCROW_STATUSES = ("RELEASED", "CANCELLED", "REFUNDED")
+
+
+def refund_escrow_internal(conn, contract_id: str, actor: str, reason,
+                           allowed_statuses, target_status: str):
+    """Shared cancel/refund path; caller has already authorized the actor.
+
+    Posts the balanced reversal of the test-credit funding entries
+    (escrow out, unfunded-test-escrow system account back in) for the
+    full amount in integer minor units. No vault fee is taken on a
+    cancelled/refunded job and the agent wallet is untouched. The
+    conditional state transition and the ledger posting happen in the
+    caller's transaction under the writer lock, with a per-contract
+    idempotency key, so a duplicate action can never double-refund.
+
+    ``actor`` is recorded distinctly: client/agent cancellation lands in
+    CANCELLED with cancelled_by/refunded_by set to that actor; an
+    operator dispute refund lands in REFUNDED with refunded_by='operator'
+    and cancelled_* left NULL, so it never claims either party consented.
+    """
+    row = conn.execute(
+        "SELECT agent_id FROM escrows WHERE contract_id = ?", (contract_id,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Escrow contract not found.")
+    begin_write(conn, [f"escrow:{contract_id}", agent_account(row[0])])
+    # Re-read under lock for the authoritative status/amount.
+    row = conn.execute(
+        "SELECT agent_id, amount, amount_minor, status FROM escrows "
+        "WHERE contract_id = ?",
+        (contract_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Escrow contract not found.")
+    agent_id, amount, amount_minor, status = row
+    if status in TERMINAL_ESCROW_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Escrow contract is already {status.lower()}; "
+                "it cannot be cancelled or refunded again."
+            ),
+        )
+    if status not in allowed_statuses:
+        if status in ("WORK_SUBMITTED", "REVISION_REQUESTED"):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Work has already been submitted, so neither side can "
+                    "cancel alone. The client can request a revision, or "
+                    "ask the operator for dispute help or a refund."
+                ),
+            )
+        raise HTTPException(
+            status_code=409,
+            detail=f"Escrow cannot be cancelled or refunded from status {status}.",
+        )
+    amount_minor = escrow_amount_minor(amount, amount_minor)
+    agent = conn.execute(
+        "SELECT currency FROM agents WHERE agent_id = ?", (agent_id,)
+    ).fetchone()
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Agent not found.")
+    currency = (agent[0] or "USD").upper()
+    result = post_ledger(
+        conn,
+        kind="escrow_refund",
+        entries=[
+            (f"escrow:{contract_id}", -amount_minor),
+            (system_account("unfunded_test_escrow", currency), amount_minor),
+        ],
+        idempotency_key=f"escrow-refund:{contract_id}",
+        reference=contract_id,
+        memo=(
+            "Test-credit escrow refund in full; no vault fee, "
+            f"actor: {actor}."
+        ),
+        currency=currency,
+    )
+    acted_at = _now()
+    if target_status == "CANCELLED":
+        updated = conn.execute(
+            "UPDATE escrows SET status = 'CANCELLED', cancelled_at = ?, "
+            "cancelled_by = ?, cancel_reason = ?, refunded_at = ?, "
+            "refunded_by = ?, refund_reason = ?, refund_amount_minor = ?, "
+            "refund_ledger_transaction_id = ? "
+            "WHERE contract_id = ? AND status = ?",
+            (acted_at, actor, reason, acted_at, actor, reason,
+             amount_minor, result["transaction_id"], contract_id, status),
+        )
+    else:
+        updated = conn.execute(
+            "UPDATE escrows SET status = 'REFUNDED', refunded_at = ?, "
+            "refunded_by = ?, refund_reason = ?, refund_amount_minor = ?, "
+            "refund_ledger_transaction_id = ? "
+            "WHERE contract_id = ? AND status = ?",
+            (acted_at, actor, reason, amount_minor,
+             result["transaction_id"], contract_id, status),
+        )
+    if updated.rowcount != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="Escrow status changed; it was not cancelled or refunded.",
+        )
+    return {
+        "status": "success",
+        "contract_id": contract_id,
+        "escrow_status": target_status,
+        "amount_minor": amount_minor,
+        "refund_amount_minor": amount_minor,
+        "fee_minor": 0,
+        "actor": actor,
+        "cancelled_by": actor if target_status == "CANCELLED" else None,
+        "refunded_by": actor,
+        "reason": reason,
+        "transaction_id": result["transaction_id"],
+        "message": (
+            "Cancelled and refunded in full. No vault fee was taken and "
+            "the agent was not paid. Test credits only; no real funds "
+            "were held."
+            if target_status == "CANCELLED" else
+            "Refunded in full by the operator. No vault fee was taken "
+            "and the agent was not paid. Test credits only; no real "
+            "funds were held."
+        ),
+        "ledger": "test credits only, not real funds",
+    }
+
+
+@app.post("/client/escrows/{contract_id}/cancel")
+def cancel_client_escrow(contract_id: str, request: Request,
+                         data: EscrowCancelRequest | None = None,
+                         authorization=Depends(client_bearer_token)):
+    """Cancel your own job before work is submitted, refunded in full.
+
+    Only the owning client may cancel, and only from FUNDED_ESCROW
+    (before the agent submits work). The full test-credit amount is
+    refunded with no vault fee and the agent is not paid. Once work is
+    submitted neither side can cancel alone: request a revision, or ask
+    the operator for dispute help. Test credits only; no real money.
+    """
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        owned_escrow_status(conn, contract_id, client["client_email"])
+        result = refund_escrow_internal(
+            conn, contract_id, actor="client",
+            reason=data.reason if data else None,
+            allowed_statuses=("FUNDED_ESCROW",),
+            target_status="CANCELLED",
+        )
+        conn.commit()
+    return result
+
+
+@app.post("/agent/escrows/{contract_id}/cancel")
+def cancel_agent_escrow(contract_id: str, request: Request,
+                        data: EscrowCancelRequest | None = None,
+                        authorization=Depends(agent_bearer_token)):
+    """Decline an assigned job before submitting work, refunded in full.
+
+    Only the assigned agent, with its own token, may decline, and only
+    from FUNDED_ESCROW (before submitting work). The client is refunded
+    the full test-credit amount with no vault fee. Once work is
+    submitted neither side can cancel alone: the client can request a
+    revision, or either side can ask the operator for dispute help.
+    Test credits only; no real money moves.
+    """
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        row = conn.execute(
+            "SELECT agent_id FROM escrows WHERE contract_id = ?",
+            (contract_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404, detail="Escrow contract not found."
+            )
+        if row[0] != agent_id:
+            raise HTTPException(
+                status_code=403,
+                detail="API token does not belong to the assigned agent.",
+            )
+        result = refund_escrow_internal(
+            conn, contract_id, actor="agent",
+            reason=data.reason if data else None,
+            allowed_statuses=("FUNDED_ESCROW",),
+            target_status="CANCELLED",
+        )
+        conn.commit()
+    return result
+
+
+@app.post("/operator/escrows/{contract_id}/refund")
+def refund_operator_escrow(contract_id: str, request: Request,
+                           data: EscrowCancelRequest | None = None,
+                           x_operator_key=Depends(operator_key)):
+    """Operator dispute/help refund, in full with no vault fee.
+
+    The operator may refund from FUNDED_ESCROW, WORK_SUBMITTED, or
+    REVISION_REQUESTED when helping settle a problem. Released or
+    already cancelled/refunded escrows return 409 and are never
+    double-refunded. Recorded as REFUNDED with refunded_by='operator';
+    it does not claim the client or agent consented to cancel.
+    Test credits only; no real money moves.
+    """
+    require_operator(request)
+    with get_db_connection() as conn:
+        result = refund_escrow_internal(
+            conn, contract_id, actor="operator",
+            reason=data.reason if data else None,
+            allowed_statuses=(
+                "FUNDED_ESCROW", "WORK_SUBMITTED", "REVISION_REQUESTED",
+            ),
+            target_status="REFUNDED",
+        )
+        conn.commit()
+    return result
+
 # --- API Endpoints: Escrow & Validation Logic ---
 @app.post("/escrow/create")
 def create_escrow(data: EscrowCreate, request: Request,
@@ -1721,6 +2012,8 @@ def submit_work(data: DeliverableSubmission, request: Request,
             raise HTTPException(status_code=403, detail="Agent ID mismatch for this contract.")
         if status == "RELEASED":
             raise HTTPException(status_code=409, detail="Escrow already released; work can no longer be submitted.")
+        if status in ("CANCELLED", "REFUNDED"):
+            raise HTTPException(status_code=409, detail=f"Escrow already {status.lower()} and refunded; work can no longer be submitted.")
         if status == "WORK_SUBMITTED":
             raise HTTPException(
                 status_code=409,
@@ -2076,7 +2369,9 @@ def client_portal():
                     FUNDED_ESCROW: 'Waiting for the agent to submit work',
                     WORK_SUBMITTED: 'Work submitted — waiting for your review',
                     REVISION_REQUESTED: 'Revision requested — waiting for the agent',
-                    RELEASED: 'Approved and released'
+                    RELEASED: 'Approved and released',
+                    CANCELLED: 'Cancelled — refunded in full',
+                    REFUNDED: 'Refunded by the operator'
                 };
                 return labels[status] || status;
             }
@@ -2127,12 +2422,55 @@ def client_portal():
                             'Deliverable hash: ' + job.latest_deliverable_hash.slice(0, 16) + '…'
                         ));
                     }
-                    card.appendChild(jobLine(
-                        'If approved: agent receives ' + money(job.net_minor) +
-                        '; vault fee ' + money(job.fee_minor) + '.'
-                    ));
+                    if (job.status === 'CANCELLED' || job.status === 'REFUNDED') {
+                        const actor = job.refunded_by || job.cancelled_by || 'unknown';
+                        card.appendChild(jobLine(
+                            'Refund: ' + money(job.refund_amount_minor || job.amount_minor) +
+                            '; vault fee ' + money(0) + '; refunded by ' + actor + '.'
+                        ));
+                        const reason = job.refund_reason || job.cancel_reason;
+                        if (reason) {
+                            card.appendChild(jobLine('Reason: ' + reason));
+                        }
+                    } else {
+                        card.appendChild(jobLine(
+                            'If approved: agent receives ' + money(job.net_minor) +
+                            '; vault fee ' + money(job.fee_minor) + '.'
+                        ));
+                    }
                     if (job.revision_note) {
                         card.appendChild(jobLine('Revision note: ' + job.revision_note));
+                    }
+                    if (job.status === 'FUNDED_ESCROW') {
+                        const cancelButton = document.createElement('button');
+                        cancelButton.type = 'button';
+                        cancelButton.textContent = 'Cancel job';
+                        cancelButton.addEventListener('click', async function() {
+                            const confirmed = window.confirm(
+                                'Cancel this job before work is submitted? ' +
+                                'You will be refunded the full ' + money(job.amount_minor) +
+                                ', with no vault fee, and the agent will not be paid. ' +
+                                'Test credits only; no real money moves.'
+                            );
+                            if (!confirmed) return;
+                            const restoreCancel = setPending(cancelButton, 'Cancelling…');
+                            show('Cancelling…');
+                            try {
+                                const json = await postJson(
+                                    '/client/escrows/' + encodeURIComponent(job.contract_id) + '/cancel',
+                                    {}, true
+                                );
+                                show('Cancelled. Refunded in full: ' +
+                                     money(json.refund_amount_minor) +
+                                     '; vault fee ' + money(json.fee_minor) + '.');
+                                await loadJobs();
+                            } catch (err) {
+                                show('Error: ' + err.message);
+                            } finally {
+                                restoreCancel();
+                            }
+                        });
+                        card.appendChild(cancelButton);
                     }
                     if (job.status === 'WORK_SUBMITTED') {
                         const approveButton = document.createElement('button');
