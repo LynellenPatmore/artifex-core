@@ -1,4 +1,5 @@
 import os
+import re
 import tempfile
 import uuid
 
@@ -549,7 +550,7 @@ def test_client_registration_normalizes_email_and_hashes_password():
     assert registered.json()["client_email"] == normalized
     assert registered.json()["name"] == "Human Tester"
     assert registered.json()["recovery_code_active"] is False
-    assert "create an account recovery code" in registered.json()["recovery_notice"]
+    assert "create a backup account recovery code" in registered.json()["recovery_notice"]
     assert CLIENT_PASSWORD not in registered.text
 
     duplicate = client.post(
@@ -858,7 +859,7 @@ def test_client_portal_feedback_is_visible_and_immediate():
     # Register success clears the password, prefills login, and says next step.
     assert "document.getElementById('register_password').value = ''" in html
     assert "document.getElementById('login_email').value" in html
-    assert "Next step: log in below, then create a recovery code" in html
+    assert "Next step: log in below, then create a backup recovery code" in html
     # Non-JSON / network failures still produce visible feedback.
     assert "Could not reach Artifex." in html
     assert "response.text()" in html
@@ -1206,7 +1207,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.8.0"
+    assert spec["info"]["version"] == "3.9.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1508,7 +1509,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.8.0"
+    assert spec["info"]["version"] == "3.9.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1812,7 +1813,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.8.0"
+    assert spec["info"]["version"] == "3.9.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2174,6 +2175,16 @@ def test_client_portal_recovery_forms_and_prompts():
     html = response.text
     for hook in (
         'id="forgotPasswordForm"',
+        'id="emailResetCodeButton"',
+        "Email me a reset code",
+        "we will email you a temporary reset code",
+        "It expires in 15 minutes",
+        'id="resetPasswordForm"',
+        "Enter your reset code",
+        "A saved recovery code also works as a backup",
+        "operator claim code is only a last resort",
+        "Emailing reset code…",
+        "postJson('/client/recovery/email-code'",
         'id="recovery_email"',
         'id="recovery_code"',
         'id="recovery_new_password"',
@@ -2193,8 +2204,8 @@ def test_client_portal_recovery_forms_and_prompts():
         "Generating recovery code…",
         "postJson('/client/recovery/code'",
         "codeBox.value = json.recovery_code",
-        "No active recovery code yet.",
-        "Please create a recovery code below",
+        "No active backup recovery code yet.",
+        "Please create a backup recovery code below",
         "clearRecoverySecrets()",
         "document.getElementById('recovery_code').value = ''",
         "document.getElementById('recovery_new_password').value = ''",
@@ -2204,3 +2215,332 @@ def test_client_portal_recovery_forms_and_prompts():
     assert "innerHTML" not in html
     assert "localStorage" not in html
     assert "sessionStorage" not in html
+
+
+# --- Phase 2 email-delivered password reset tests (fake SMTP only) ---
+
+class FakeSMTP:
+    instances = []
+    fail_send = False
+
+    def __init__(self, host, port, timeout=None, context=None):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.context = context
+        self.starttls_context = None
+        self.login_args = None
+        self.messages = []
+        FakeSMTP.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+    def ehlo(self):
+        return (250, b"ok")
+
+    def starttls(self, context=None):
+        self.starttls_context = context
+        return (220, b"ok")
+
+    def login(self, username, password):
+        self.login_args = (username, password)
+        return (235, b"ok")
+
+    def send_message(self, message):
+        if FakeSMTP.fail_send:
+            raise OSError("fake smtp failure")
+        self.messages.append(message)
+        return {}
+
+
+def configure_fake_smtp(monkeypatch, port="587", tls=None):
+    monkeypatch.setenv("ARTIFEX_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("ARTIFEX_SMTP_PORT", port)
+    monkeypatch.setenv("ARTIFEX_SMTP_USERNAME", "smtp-user")
+    monkeypatch.setenv("ARTIFEX_SMTP_PASSWORD", "fake-smtp-password")
+    monkeypatch.setenv("ARTIFEX_SMTP_FROM", "no-reply@example.com")
+    if tls is None:
+        monkeypatch.delenv("ARTIFEX_SMTP_TLS", raising=False)
+    else:
+        monkeypatch.setenv("ARTIFEX_SMTP_TLS", tls)
+    monkeypatch.setattr(artifex_core.smtplib, "SMTP", FakeSMTP)
+    monkeypatch.setattr(artifex_core.smtplib, "SMTP_SSL", FakeSMTP)
+    FakeSMTP.instances.clear()
+    FakeSMTP.fail_send = False
+    with artifex_core.get_db_connection() as conn:
+        conn.execute("DELETE FROM client_recovery_email_requests")
+        conn.commit()
+
+
+def sent_messages():
+    return [m for server in FakeSMTP.instances for m in server.messages]
+
+
+def code_from_email(message):
+    body = message.get_content()
+    match = re.search(r"\b[0-9A-Z]{5}-[0-9A-Z]{5}\b", body)
+    assert match, body
+    return match.group(0)
+
+
+def request_email_code(email):
+    return client.post(
+        "/client/recovery/email-code", json={"client_email": email}
+    )
+
+
+def test_email_reset_unconfigured_returns_503_before_lookup(monkeypatch):
+    email, _token = register_client()
+    for name in (
+        "ARTIFEX_SMTP_HOST", "ARTIFEX_SMTP_PORT",
+        "ARTIFEX_SMTP_USERNAME", "ARTIFEX_SMTP_PASSWORD",
+        "ARTIFEX_SMTP_FROM", "ARTIFEX_SMTP_TLS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    existing = request_email_code(email)
+    unknown = request_email_code(f"{unique('missing')}@example.com")
+    assert existing.status_code == unknown.status_code == 503
+    assert existing.json() == unknown.json()
+    assert "not configured yet" in existing.json()["detail"]
+    assert "saved recovery code" in existing.json()["detail"]
+    with artifex_core.get_db_connection() as conn:
+        rows = conn.execute(
+            "SELECT COUNT(*) FROM client_recovery_codes "
+            "WHERE lower(client_email) = ? AND kind = 'email_reset'",
+            (email,),
+        ).fetchone()[0]
+    assert rows == 0
+    # Partial configuration is still not configured.
+    monkeypatch.setenv("ARTIFEX_SMTP_HOST", "smtp.example.com")
+    assert request_email_code(email).status_code == 503
+
+
+def test_email_reset_generic_unknown_and_existing_and_hash_only(monkeypatch):
+    configure_fake_smtp(monkeypatch)
+    email, token = register_client()
+    unknown_email = f"{unique('unknown-email')}@example.com"
+
+    unknown = request_email_code(unknown_email)
+    assert unknown.status_code == 200, unknown.text
+    assert sent_messages() == []
+
+    existing = request_email_code(email.upper())
+    assert existing.status_code == 200, existing.text
+    assert existing.json() == unknown.json() == {
+        "status": "success",
+        "message": (
+            "If an account exists for that email, a reset code is on "
+            "its way."
+        ),
+    }
+    messages = sent_messages()
+    assert len(messages) == 1
+    message = messages[0]
+    assert message["To"] == email
+    assert message["From"] == "Artifex <no-reply@example.com>"
+    assert message["Subject"] == "Artifex password reset code"
+    body = message.get_content()
+    assert "expires in 15 minutes" in body
+    assert "ignore this email" in body
+    assert "Never share this code" in body
+    code = code_from_email(message)
+    assert code not in existing.text
+    server = FakeSMTP.instances[-1]
+    assert (server.host, server.port) == ("smtp.example.com", 587)
+    assert server.starttls_context is not None
+    assert server.login_args == ("smtp-user", "fake-smtp-password")
+
+    with artifex_core.get_db_connection() as conn:
+        rows = conn.execute(
+            "SELECT code_hash, kind, issued_by, created_at, expires_at, "
+            "used_at, revoked_at FROM client_recovery_codes "
+            "WHERE lower(client_email) = ? AND kind = 'email_reset'",
+            (email,),
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == artifex_core.hash_token(
+        artifex_core.normalize_recovery_code(code)
+    )
+    assert code not in str(rows)
+    assert rows[0][1:3] == ("email_reset", "email")
+    assert 14 * 60 < rows[0][4] - rows[0][3] <= 15 * 60
+    assert rows[0][5:] == (None, None)
+
+    # Reset works, revokes the session, is one-time, audits email_reset.
+    reset = reset_with_code(email, code.lower())
+    assert reset.status_code == 200, reset.text
+    assert client.get("/client/profile", headers=auth(token)).status_code == 401
+    assert reset_with_code(
+        email, code, "another replacement password"
+    ).status_code == 401
+    login = client.post(
+        "/client/login",
+        json={"client_email": email, "password": "replacement password value"},
+    )
+    assert login.status_code == 200, login.text
+    client.cookies.clear()
+    with artifex_core.get_db_connection() as conn:
+        audit = conn.execute(
+            "SELECT password_reset_by FROM clients "
+            "WHERE lower(client_email) = ?",
+            (email,),
+        ).fetchone()
+    assert audit[0] == "email_reset"
+
+
+def test_email_reset_new_request_revokes_prior_and_expiry(monkeypatch):
+    configure_fake_smtp(monkeypatch)
+    email, _token = register_client()
+    assert request_email_code(email).status_code == 200
+    first_code = code_from_email(sent_messages()[-1])
+    # Move the recorded request past the cooldown, then request again.
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE client_recovery_email_requests SET requested_at = ?",
+            (artifex_core._now() - 61,),
+        )
+        conn.commit()
+    assert request_email_code(email).status_code == 200
+    second_code = code_from_email(sent_messages()[-1])
+    assert second_code != first_code
+    assert reset_with_code(email, first_code).status_code == 401
+
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE client_recovery_codes SET expires_at = ? "
+            "WHERE lower(client_email) = ? AND kind = 'email_reset' "
+            "AND used_at IS NULL AND revoked_at IS NULL",
+            (artifex_core._now() - 1, email),
+        )
+        conn.commit()
+    expired = reset_with_code(email, second_code)
+    assert expired.status_code == 401
+    assert expired.json() == {"detail": "Invalid email or recovery code."}
+
+
+def test_email_reset_legacy_client_can_claim_via_email(monkeypatch):
+    configure_fake_smtp(monkeypatch)
+    legacy_email = f"{unique('legacy-email')}@example.com"
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO clients (client_email, name) VALUES (?, ?)",
+            (legacy_email.upper(), "Legacy Human"),
+        )
+        conn.commit()
+    response = request_email_code(legacy_email)
+    assert response.status_code == 200, response.text
+    message = sent_messages()[-1]
+    assert message["To"] == legacy_email
+    code = code_from_email(message)
+    assert reset_with_code(legacy_email, code).status_code == 200
+    login = client.post(
+        "/client/login",
+        json={"client_email": legacy_email,
+              "password": "replacement password value"},
+    )
+    assert login.status_code == 200, login.text
+    client.cookies.clear()
+
+
+def test_email_reset_request_rate_limits(monkeypatch):
+    configure_fake_smtp(monkeypatch)
+    email, _token = register_client()
+    assert request_email_code(email).status_code == 200
+    assert len(sent_messages()) == 1
+    # Cooldown: immediate re-request is generic and sends nothing.
+    limited = request_email_code(email)
+    assert limited.status_code == 200
+    assert limited.json()["message"].startswith("If an account exists")
+    assert len(sent_messages()) == 1
+
+    # Five allowed requests per email per hour, then limited.
+    for _ in range(4):
+        with artifex_core.get_db_connection() as conn:
+            conn.execute(
+                "UPDATE client_recovery_email_requests "
+                "SET requested_at = requested_at - 61"
+            )
+            conn.commit()
+        assert request_email_code(email).status_code == 200
+    assert len(sent_messages()) == 5
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE client_recovery_email_requests "
+            "SET requested_at = requested_at - 61"
+        )
+        conn.commit()
+    assert request_email_code(email).status_code == 200
+    assert len(sent_messages()) == 5
+
+    # Peer cap: learn this client's peer key from a real request, seed
+    # it to the hourly cap, then a fresh email from the same peer is
+    # generically limited and sends nothing.
+    configure_fake_smtp(monkeypatch)
+    other_email, _other_token = register_client()
+    assert request_email_code(other_email).status_code == 200
+    assert len(sent_messages()) == 1
+    with artifex_core.get_db_connection() as conn:
+        peer_key = conn.execute(
+            "SELECT peer_key FROM client_recovery_email_requests"
+        ).fetchone()[0]
+        now = artifex_core._now()
+        for index in range(artifex_core.EMAIL_RESET_MAX_PER_PEER_HOUR - 1):
+            conn.execute(
+                "INSERT INTO client_recovery_email_requests "
+                "(request_id, email_key, peer_key, requested_at) "
+                "VALUES (?, ?, ?, ?)",
+                (f"seed-{index}", f"seed-email-{index}", peer_key, now - 120),
+            )
+        conn.commit()
+    FakeSMTP.instances.clear()
+    fresh_email, _fresh_token = register_client()
+    assert request_email_code(fresh_email).status_code == 200
+    assert sent_messages() == []
+
+
+def test_email_reset_smtp_failure_generic_and_code_revoked(monkeypatch, caplog):
+    configure_fake_smtp(monkeypatch)
+    email, _token = register_client()
+    FakeSMTP.fail_send = True
+    with caplog.at_level("WARNING"):
+        response = request_email_code(email)
+    assert response.status_code == 200, response.text
+    assert response.json()["message"].startswith("If an account exists")
+    assert sent_messages() == []
+    with artifex_core.get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT code_hash, revoked_at FROM client_recovery_codes "
+            "WHERE lower(client_email) = ? AND kind = 'email_reset'",
+            (email,),
+        ).fetchone()
+    assert row is not None and row[1] is not None
+    # Sanitized log: no recipient, code hash, or SMTP password.
+    assert email not in caplog.text
+    assert row[0] not in caplog.text
+    assert "fake-smtp-password" not in caplog.text
+
+
+def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
+    # Port 465 defaults to implicit SSL (SMTP_SSL, no STARTTLS).
+    configure_fake_smtp(monkeypatch, port="465")
+    email, _token = register_client()
+    assert request_email_code(email).status_code == 200
+    server = FakeSMTP.instances[-1]
+    assert server.port == 465
+    assert server.context is not None
+    assert server.starttls_context is None
+
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.9.0"
+    email_code = spec["paths"]["/client/recovery/email-code"]["post"]
+    assert "security" not in email_code
+    reset = spec["paths"]["/client/recovery/reset"]["post"]
+    assert "security" not in reset
+    operator = spec["paths"]["/operator/clients/recovery-code"]["post"]
+    assert operator.get("security") == [{"OperatorKey": []}]
+    html = client.get("/client/portal").text
+    assert "claim code the operator gave you" not in html
