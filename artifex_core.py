@@ -7,19 +7,24 @@ import base64
 import hashlib
 import hmac
 import html
+import logging
 import os
 import re
 import secrets
+import smtplib
+import ssl
 import time
 import uuid
 from decimal import Decimal, InvalidOperation
+from email.message import EmailMessage
+from email.utils import formataddr, parseaddr
 from pathlib import Path
 from urllib.parse import urlparse
 
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.8.0"
+    version="3.9.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -222,6 +227,25 @@ def ensure_schema(conn):
             updated_at {number_type} NOT NULL
         )
     """)
+    # Email-reset requests are recorded by hashed email/peer keys only,
+    # so request throttling works for unknown addresses too without
+    # storing a list of probed emails or trusting forwarded headers.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS client_recovery_email_requests (
+            request_id TEXT PRIMARY KEY,
+            email_key TEXT NOT NULL,
+            peer_key TEXT NOT NULL,
+            requested_at {number_type} NOT NULL
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_client_recovery_email_requests_email "
+        "ON client_recovery_email_requests (email_key, requested_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_client_recovery_email_requests_peer "
+        "ON client_recovery_email_requests (peer_key, requested_at)"
+    )
     # Phase 1: append-only double-entry-style ledger in integer minor units.
     # Balances are derived by summing entries; agents.wallet_balance is kept
     # only as a legacy mirror and is never the source of truth.
@@ -647,9 +671,14 @@ def authenticate_client(conn, request: Request):
 # --- Phase 2 human account recovery helpers ---
 CLIENT_RECOVERY_CODE_TTL_SECONDS = 365 * 24 * 60 * 60
 OPERATOR_CLAIM_CODE_TTL_SECONDS = 24 * 60 * 60
+EMAIL_RESET_CODE_TTL_SECONDS = 15 * 60
 CLIENT_RECOVERY_MAX_FAILURES = 5
 CLIENT_RECOVERY_LOCK_SECONDS = 15 * 60
+EMAIL_RESET_COOLDOWN_SECONDS = 60
+EMAIL_RESET_MAX_PER_EMAIL_HOUR = 5
+EMAIL_RESET_MAX_PER_PEER_HOUR = 20
 _RECOVERY_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+logger = logging.getLogger(__name__)
 
 
 def generate_recovery_code() -> str:
@@ -669,6 +698,22 @@ def generate_recovery_code() -> str:
     return f"ARTIFEX-{grouped}"
 
 
+def generate_email_reset_code() -> str:
+    """Return a short temporary code for email delivery.
+
+    Ten Crockford-base32 characters carry 50 bits of entropy. That is
+    deliberately shorter/easier to type than the saved recovery code,
+    and is safe here because the code expires in 15 minutes, is
+    one-time, only its hash is stored, and reset guessing is throttled
+    (5 failures lock attempts for 15 minutes).
+    """
+    chars = "".join(
+        _RECOVERY_CODE_ALPHABET[secrets.randbelow(len(_RECOVERY_CODE_ALPHABET))]
+        for _ in range(10)
+    )
+    return f"{chars[:5]}-{chars[5:]}"
+
+
 def normalize_recovery_code(value: str) -> str:
     """Canonicalize a recovery code for hashing/comparison.
 
@@ -682,7 +727,8 @@ def normalize_recovery_code(value: str) -> str:
 
 
 def issue_client_recovery_code(conn, client_email: str, kind: str,
-                               issued_by: str, ttl_seconds: int):
+                               issued_by: str, ttl_seconds: int,
+                               code_factory=generate_recovery_code):
     """Revoke prior unused codes of this kind and issue a fresh one.
 
     Returns ``(plaintext_code, expires_at)``; the plaintext is returned
@@ -695,7 +741,8 @@ def issue_client_recovery_code(conn, client_email: str, kind: str,
         "AND used_at IS NULL AND revoked_at IS NULL",
         (now, client_email, kind),
     )
-    code = generate_recovery_code()
+    code = code_factory()
+    code_id = uuid.uuid4().hex
     expires_at = now + ttl_seconds
     conn.execute(
         """
@@ -705,7 +752,7 @@ def issue_client_recovery_code(conn, client_email: str, kind: str,
         VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            uuid.uuid4().hex,
+            code_id,
             client_email,
             hash_token(normalize_recovery_code(code)),
             kind,
@@ -714,7 +761,7 @@ def issue_client_recovery_code(conn, client_email: str, kind: str,
             expires_at,
         ),
     )
-    return code, expires_at
+    return code, expires_at, code_id
 
 
 def active_self_recovery_code(conn, client_email: str):
@@ -748,6 +795,103 @@ def _recovery_attempt_key(request: Request, client_email: str) -> str:
     # so they are deliberately not trusted here.
     peer = request.client.host if request.client is not None else ""
     return hash_token(f"{client_email}\n{peer or ''}")
+
+
+def _direct_peer(request: Request) -> str:
+    return request.client.host if request.client is not None else ""
+
+
+def smtp_config():
+    """Return validated SMTP settings from the environment, or None.
+
+    Provider-agnostic: any standard SMTP service (for example Brevo or
+    Resend) can be configured on the host without a code change. All
+    of host/username/password/from must be present; the port defaults
+    to 587 and TLS defaults to implicit SSL on 465, STARTTLS otherwise.
+    Invalid or incomplete configuration returns None so the endpoint
+    can say plainly that email reset is not configured yet. Secret
+    values are never logged or returned.
+    """
+    host = (os.environ.get("ARTIFEX_SMTP_HOST") or "").strip()
+    username = (os.environ.get("ARTIFEX_SMTP_USERNAME") or "").strip()
+    password = os.environ.get("ARTIFEX_SMTP_PASSWORD") or ""
+    sender = (os.environ.get("ARTIFEX_SMTP_FROM") or "").strip()
+    if not host or not username or not password.strip() or not sender:
+        return None
+    if any(c in host for c in " \t\r\n") or "\r" in username or "\n" in username:
+        return None
+    if "\r" in password or "\n" in password or "\r" in sender or "\n" in sender:
+        return None
+    _display_name, sender_address = parseaddr(sender)
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", sender_address or ""):
+        return None
+    raw_port = (os.environ.get("ARTIFEX_SMTP_PORT") or "587").strip()
+    try:
+        port = int(raw_port)
+    except ValueError:
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    tls_mode = (os.environ.get("ARTIFEX_SMTP_TLS") or "").strip().lower()
+    if not tls_mode:
+        tls_mode = "ssl" if port == 465 else "starttls"
+    if tls_mode not in ("starttls", "ssl", "none"):
+        return None
+    raw_timeout = (
+        os.environ.get("ARTIFEX_SMTP_TIMEOUT_SECONDS") or "10"
+    ).strip()
+    try:
+        timeout = float(raw_timeout)
+    except ValueError:
+        return None
+    if not 1 <= timeout <= 30:
+        return None
+    from_header = sender if _display_name else formataddr(("Artifex", sender_address))
+    return {
+        "host": host,
+        "port": port,
+        "username": username,
+        "password": password,
+        "from_header": from_header,
+        "tls_mode": tls_mode,
+        "timeout": timeout,
+    }
+
+
+def send_password_reset_email(config, recipient: str, code: str) -> None:
+    """Send the temporary reset code by SMTP. Raises on failure.
+
+    The plaintext code exists only in this message and the caller's
+    memory; it is never stored or logged.
+    """
+    message = EmailMessage()
+    message["From"] = config["from_header"]
+    message["To"] = recipient
+    message["Subject"] = "Artifex password reset code"
+    message.set_content(
+        "Your Artifex password reset code is:\n\n"
+        f"{code}\n\n"
+        "It expires in 15 minutes and can be used once. Enter it in "
+        "the Artifex client portal with your new password.\n\n"
+        "If you did not request this, ignore this email. "
+        "Never share this code with anyone.\n"
+    )
+    if config["tls_mode"] == "ssl":
+        server = smtplib.SMTP_SSL(
+            config["host"], config["port"], timeout=config["timeout"],
+            context=ssl.create_default_context(),
+        )
+    else:
+        server = smtplib.SMTP(
+            config["host"], config["port"], timeout=config["timeout"]
+        )
+    with server:
+        server.ehlo()
+        if config["tls_mode"] == "starttls":
+            server.starttls(context=ssl.create_default_context())
+            server.ehlo()
+        server.login(config["username"], config["password"])
+        server.send_message(message)
 
 
 def require_operator(request: Request):
@@ -1095,6 +1239,15 @@ class ClientRecoveryReset(BaseModel):
         return validate_client_password(value)
 
 
+class ClientRecoveryEmailCodeRequest(BaseModel):
+    client_email: str
+
+    @field_validator("client_email")
+    @classmethod
+    def email_must_be_valid(cls, value: str) -> str:
+        return validate_client_email(value)
+
+
 class OperatorClientRecoveryCodeIssue(BaseModel):
     client_email: str
 
@@ -1408,7 +1561,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.8.0",
+        "version": "3.9.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -1631,9 +1784,9 @@ def register_client(data: ClientRegister):
         "recovery_code_active": False,
         "recovery_code_expires_at": None,
         "recovery_notice": (
-            "After logging in, create an account recovery code and save it "
-            "somewhere safe. It is how you reset your password if you "
-            "forget it."
+            "After logging in, create a backup account recovery code "
+            "and save it somewhere safe, as a backup if email reset "
+            "is unavailable."
         ),
     }
 
@@ -1680,8 +1833,8 @@ def login_client(data: ClientLogin, request: Request, response: Response):
         **recovery,
         "recovery_notice": (
             None if recovery["recovery_code_active"] else
-            "Create an account recovery code and save it somewhere safe. "
-            "It is how you reset your password if you forget it."
+            "Create a backup account recovery code and save it "
+            "somewhere safe, as a backup if email reset is unavailable."
         ),
     }
 
@@ -1819,7 +1972,7 @@ def generate_client_recovery_code(data: ClientRecoveryCodeGenerate,
             raise HTTPException(
                 status_code=401, detail="Invalid email or password."
             )
-        code, expires_at = issue_client_recovery_code(
+        code, expires_at, _code_id = issue_client_recovery_code(
             conn,
             client["client_email"],
             kind="self",
@@ -1841,11 +1994,141 @@ def generate_client_recovery_code(data: ClientRecoveryCodeGenerate,
     }
 
 
+@app.post("/client/recovery/email-code")
+def request_client_recovery_email_code(
+        data: ClientRecoveryEmailCodeRequest, request: Request):
+    """Email a temporary password-reset code to the account holder.
+
+    This is the normal forgot-password path: the human does not need
+    the operator. If SMTP is not fully configured on the host this
+    returns 503 before any account lookup and does not pretend a code
+    was sent. When configured, existing, legacy passwordless, and
+    unknown emails all receive the same generic response; a code is
+    issued and emailed only when a client row exists (including a
+    legacy row, so its email owner can set a first password). Codes
+    expire in 15 minutes, are one-time, only hashes are stored, and a
+    new request revokes prior unused email codes. Requests are
+    persistently throttled per normalized email (1/minute, 5/hour)
+    and direct peer address (20/hour; forwarded headers are not
+    trusted), with the same generic response when limited. SMTP
+    failures also return the generic response, revoke the issued
+    code, and log only the error type — never the code, recipient,
+    or credentials.
+    """
+    config = smtp_config()
+    if config is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Email password reset is not configured yet. Use your "
+                "saved recovery code, or ask the operator for help as "
+                "a last resort."
+            ),
+        )
+    generic = {
+        "status": "success",
+        "message": (
+            "If an account exists for that email, a reset code is on "
+            "its way."
+        ),
+    }
+    now = _now()
+    email_key = hash_token(f"email-reset-email:{data.client_email}")
+    peer_key = hash_token(f"email-reset-peer:{_direct_peer(request)}")
+    code = None
+    code_id = None
+    recipient = None
+    with get_db_connection() as conn:
+        begin_write(conn, [
+            f"client:{data.client_email}",
+            f"client-recovery-email:{email_key}",
+            f"client-recovery-email-peer:{peer_key}",
+        ])
+        conn.execute(
+            "DELETE FROM client_recovery_email_requests "
+            "WHERE requested_at <= ?",
+            (now - 24 * 60 * 60,),
+        )
+        email_row = conn.execute(
+            """
+            SELECT COUNT(*), MAX(requested_at)
+            FROM client_recovery_email_requests
+            WHERE email_key = ? AND requested_at > ?
+            """,
+            (email_key, now - 60 * 60),
+        ).fetchone()
+        peer_row = conn.execute(
+            """
+            SELECT COUNT(*) FROM client_recovery_email_requests
+            WHERE peer_key = ? AND requested_at > ?
+            """,
+            (peer_key, now - 60 * 60),
+        ).fetchone()
+        email_count = int(email_row[0]) if email_row else 0
+        last_requested = (
+            float(email_row[1]) if email_row and email_row[1] is not None
+            else None
+        )
+        peer_count = int(peer_row[0]) if peer_row else 0
+        limited = (
+            email_count >= EMAIL_RESET_MAX_PER_EMAIL_HOUR
+            or peer_count >= EMAIL_RESET_MAX_PER_PEER_HOUR
+            or (
+                last_requested is not None
+                and last_requested > now - EMAIL_RESET_COOLDOWN_SECONDS
+            )
+        )
+        if limited:
+            conn.commit()
+            return generic
+        conn.execute(
+            """
+            INSERT INTO client_recovery_email_requests
+                (request_id, email_key, peer_key, requested_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (uuid.uuid4().hex, email_key, peer_key, now),
+        )
+        row = conn.execute(
+            "SELECT client_email FROM clients WHERE lower(client_email) = ?",
+            (data.client_email,),
+        ).fetchone()
+        if row is not None:
+            recipient = normalize_client_email(row[0])
+            code, _expires_at, code_id = issue_client_recovery_code(
+                conn,
+                recipient,
+                kind="email_reset",
+                issued_by="email",
+                ttl_seconds=EMAIL_RESET_CODE_TTL_SECONDS,
+                code_factory=generate_email_reset_code,
+            )
+        conn.commit()
+    if code is not None and recipient is not None:
+        try:
+            send_password_reset_email(config, recipient, code)
+        except Exception as exc:  # noqa: BLE001 - generic by design
+            logger.warning(
+                "Artifex password reset email delivery failed (%s)",
+                type(exc).__name__,
+            )
+            with get_db_connection() as conn:
+                begin_write(conn, [f"client:{recipient}"])
+                conn.execute(
+                    "UPDATE client_recovery_codes SET revoked_at = ? "
+                    "WHERE code_id = ? AND used_at IS NULL "
+                    "AND revoked_at IS NULL",
+                    (_now(), code_id),
+                )
+                conn.commit()
+    return generic
+
+
 @app.post("/client/recovery/reset")
 def reset_client_password_with_recovery_code(data: ClientRecoveryReset,
                                              request: Request,
                                              response: Response):
-    """Reset a human password with a recovery or operator claim code.
+    """Reset a human password with an emailed, saved, or claim code.
 
     Public and deliberately generic: unknown email, wrong/expired/used/
     revoked code, and legacy accounts without a code all return the
@@ -1855,7 +2138,8 @@ def reset_client_password_with_recovery_code(data: ClientRecoveryReset,
     scrypt password hash, consumes the code, revokes every session and
     every other recovery/claim code, clears the browser cookie, and
     does not auto-login — the human logs in with the new password.
-    Email-delivered reset is not built; no mail provider is configured.
+    Emailed temporary codes are the normal path; the saved recovery
+    code is a backup and the operator claim code is a last resort.
     """
     generic_detail = "Invalid email or recovery code."
     now = _now()
@@ -1939,7 +2223,10 @@ def reset_client_password_with_recovery_code(data: ClientRecoveryReset,
         else:
             code_id, _, _, kind, _, _, _, stored_email = row
             client_email = normalize_client_email(stored_email)
-            reset_by = "operator_claim" if kind == "operator" else "recovery_code"
+            reset_by = {
+                "operator": "operator_claim",
+                "email_reset": "email_reset",
+            }.get(kind, "recovery_code")
             conn.execute(
                 """
                 UPDATE clients
@@ -1989,8 +2276,8 @@ def reset_client_password_with_recovery_code(data: ClientRecoveryReset,
         "recovery_code_active": False,
         "recovery_code_expires_at": None,
         "recovery_notice": (
-            "After logging in, create a new recovery code and save it "
-            "somewhere safe."
+            "After logging in, create a new backup recovery code and "
+            "save it somewhere safe."
         ),
     }
 
@@ -2018,7 +2305,7 @@ def operator_issue_client_recovery_code(
         if row is None:
             raise HTTPException(status_code=404, detail="Client not found.")
         client_email = normalize_client_email(row[0])
-        code, expires_at = issue_client_recovery_code(
+        code, expires_at, _code_id = issue_client_recovery_code(
             conn,
             client_email,
             kind="operator",
@@ -3514,10 +3801,16 @@ def client_portal():
 
         <form id="forgotPasswordForm">
             <h2>Forgot password?</h2>
-            <p>Use the recovery code you saved, or a short-lived claim code the operator gave you privately after verifying who you are. Anyone with your email and a valid code can reset your password, so never share a code.</p>
+            <p>Enter your account email and we will email you a temporary reset code. It expires in 15 minutes.</p>
             <label>Email:</label>
             <input type="email" id="recovery_email" autocomplete="email" required>
-            <label>Recovery code:</label>
+            <button type="submit" id="emailResetCodeButton">Email me a reset code</button>
+        </form>
+
+        <form id="resetPasswordForm">
+            <h2>Enter your reset code</h2>
+            <p>Enter the code from your email below. A saved recovery code also works as a backup; an operator claim code is only a last resort. Anyone with your email and a valid code can reset your password, so never share a code.</p>
+            <label>Reset code:</label>
             <input type="text" id="recovery_code" autocomplete="one-time-code" required>
             <label>New password (at least 12 characters):</label>
             <input type="password" id="recovery_new_password" autocomplete="new-password" minlength="12" required>
@@ -3536,7 +3829,7 @@ def client_portal():
         <form id="recoverySection">
             <h2>Account recovery</h2>
             <p id="recoveryStatus">Checking recovery code…</p>
-            <p class="recovery-warning">Save your recovery code somewhere safe and private. Anyone with your email and this code can reset your password. It is shown only once; generating a new code revokes the old one. Codes expire after one year.</p>
+            <p class="recovery-warning">This saved code is a backup if email reset is unavailable. Save it somewhere safe and private. Anyone with your email and this code can reset your password. It is shown only once; generating a new code revokes the old one. Codes expire after one year.</p>
             <label>Current password:</label>
             <input type="password" id="recovery_current_password" autocomplete="current-password" required>
             <button type="submit" id="generateRecoveryCodeButton">Generate recovery code</button>
@@ -3571,6 +3864,8 @@ def client_portal():
                     loggedIn ? 'none' : 'flex';
                 document.getElementById('forgotPasswordForm').style.display =
                     loggedIn ? 'none' : 'flex';
+                document.getElementById('resetPasswordForm').style.display =
+                    loggedIn ? 'none' : 'flex';
                 document.getElementById('recoverySection').style.display =
                     loggedIn ? 'flex' : 'none';
                 document.getElementById('escrowForm').style.display =
@@ -3599,7 +3894,7 @@ def client_portal():
                         '. Generate a new one only if you lost it; the old code will stop working.';
                 } else {
                     recoveryStatus.textContent =
-                        'No active recovery code yet. Create one now and save it somewhere safe, so you can reset your password if you forget it.';
+                        'No active backup recovery code yet. Create one now and save it somewhere safe, as a backup if email reset is unavailable.';
                 }
             }
             function clearRecoverySecrets() {
@@ -3870,7 +4165,7 @@ def client_portal():
                     }, false);
                     document.getElementById('register_password').value = '';
                     document.getElementById('login_email').value = json.client_email || email;
-                    show('Account created for ' + (json.client_email || email) + '. Next step: log in below, then create a recovery code and save it somewhere safe.');
+                    show('Account created for ' + (json.client_email || email) + '. Next step: log in below, then create a backup recovery code and save it somewhere safe.');
                     document.getElementById('loginForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
                     document.getElementById('login_password').focus({ preventScroll: true });
                 } catch(err) {
@@ -3891,7 +4186,7 @@ def client_portal():
                     setAccount(json);
                     show('Logged in as ' + json.name + ' (' + json.client_email + ').' +
                         (json.recovery_code_active ? '' :
-                         ' Please create a recovery code below and save it somewhere safe.'));
+                         ' Please create a backup recovery code below and save it somewhere safe.'));
                 } catch(err) {
                     document.getElementById('login_password').value = '';
                     show('Error: ' + err.message);
@@ -3910,6 +4205,21 @@ def client_portal():
             });
             document.getElementById('forgotPasswordForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
+                const restoreButton = setPending(document.getElementById('emailResetCodeButton'), 'Emailing reset code…');
+                const email = document.getElementById('recovery_email').value;
+                show('Emailing reset code…');
+                try {
+                    const json = await postJson('/client/recovery/email-code', {
+                        client_email: email
+                    }, false);
+                    show(json.message + ' Check your inbox, then enter the code below.');
+                    document.getElementById('recovery_code').focus({ preventScroll: true });
+                } catch(err) {
+                    show('Error: ' + err.message);
+                } finally { restoreButton(); }
+            });
+            document.getElementById('resetPasswordForm').addEventListener('submit', async function(e) {
+                e.preventDefault();
                 const restoreButton = setPending(document.getElementById('forgotPasswordButton'), 'Resetting password…');
                 const email = document.getElementById('recovery_email').value;
                 show('Resetting password…');
@@ -3920,7 +4230,7 @@ def client_portal():
                         new_password: document.getElementById('recovery_new_password').value
                     }, false);
                     document.getElementById('login_email').value = email;
-                    show('Password reset. Log in with your new password, then create a new recovery code.');
+                    show('Password reset. Log in with your new password, then create a new backup recovery code.');
                     document.getElementById('loginForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
                     document.getElementById('login_password').focus({ preventScroll: true });
                 } catch(err) {
