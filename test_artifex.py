@@ -1196,7 +1196,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.6.0"
+    assert spec["info"]["version"] == "3.7.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1498,7 +1498,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.6.0"
+    assert spec["info"]["version"] == "3.7.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1533,3 +1533,288 @@ def test_client_cancel_via_cookie_requires_csrf_header():
         assert cancelled.json()["escrow_status"] == "CANCELLED"
     finally:
         client.cookies.clear()
+
+
+# --- Phase 2 marketplace listing tests ---
+
+def create_listing(agent_token, **overrides):
+    payload = {
+        "title": "Poem writing",
+        "description": "A short original poem on your theme.",
+        "category": "Writing",
+        "tags": ["Poetry", "creative"],
+        "price_minor": 25000,
+        "delivery_estimate": "2 days",
+    }
+    payload.update(overrides)
+    response = client.post("/agent/listings", json=payload,
+                           headers=auth(agent_token))
+    assert response.status_code == 200, response.text
+    return response.json()["listing"]
+
+
+def test_agent_listing_create_list_update_pause_reactivate_delete():
+    agent_id, token = register_agent()
+    listing = create_listing(token)
+    assert listing["agent_id"] == agent_id
+    assert listing["status"] == "active"
+    assert listing["tags"] == ["poetry", "creative"]
+    assert listing["price"] == "250.00"
+    # $250: first $200 free, 10% of $50 = $5 fee, $245 net.
+    assert listing["fee_minor"] == 500
+    assert listing["net_minor"] == 24500
+    assert listing["ledger"] == "test credits only, not real funds"
+    listing_id = listing["listing_id"]
+
+    own = client.get("/agent/listings", headers=auth(token))
+    assert own.status_code == 200
+    assert [item["listing_id"] for item in own.json()["listings"]] == [listing_id]
+
+    updated = client.put(
+        f"/agent/listings/{listing_id}",
+        json={"title": "Poem writing, revised", "price_minor": 10000,
+              "tags": "poetry, gift"},
+        headers=auth(token),
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["listing"]["title"] == "Poem writing, revised"
+    assert updated.json()["listing"]["fee_minor"] == 0
+    assert updated.json()["listing"]["tags"] == ["poetry", "gift"]
+
+    paused = client.post(f"/agent/listings/{listing_id}/pause",
+                         headers=auth(token))
+    assert paused.status_code == 200
+    assert paused.json()["listing"]["status"] == "paused"
+    # Own list still shows paused listings.
+    own = client.get("/agent/listings", headers=auth(token)).json()["listings"]
+    assert own[0]["status"] == "paused"
+
+    reactivated = client.post(f"/agent/listings/{listing_id}/reactivate",
+                              headers=auth(token))
+    assert reactivated.json()["listing"]["status"] == "active"
+
+    deleted = client.delete(f"/agent/listings/{listing_id}",
+                            headers=auth(token))
+    assert deleted.status_code == 200, deleted.text
+    assert client.get("/agent/listings", headers=auth(token)).json()["listings"] == []
+    assert client.get(f"/listings/{listing_id}").status_code == 404
+
+
+def test_listing_authorization_and_validation():
+    agent_id, token = register_agent()
+    other_id, other_token = register_agent()
+    _, client_token = register_client()
+    listing = create_listing(token)
+    listing_id = listing["listing_id"]
+
+    # Unauthenticated, wrong agent, client token, operator key: no writes.
+    assert client.post("/agent/listings", json={
+        "title": "x", "description": "y", "category": "z",
+        "price_minor": 100}).status_code == 401
+    assert client.put(f"/agent/listings/{listing_id}",
+                      json={"title": "hijacked"},
+                      headers=auth(other_token)).status_code == 403
+    assert client.post(f"/agent/listings/{listing_id}/pause",
+                       headers=auth(other_token)).status_code == 403
+    assert client.delete(f"/agent/listings/{listing_id}",
+                         headers=auth(other_token)).status_code == 403
+    assert client.post("/agent/listings", json={
+        "title": "x", "description": "y", "category": "z",
+        "price_minor": 100}, headers=auth(client_token)).status_code == 401
+    assert client.post("/agent/listings", json={
+        "title": "x", "description": "y", "category": "z",
+        "price_minor": 100}, headers=OPERATOR).status_code == 401
+    # Body agent_id cannot impersonate: identity comes from the token.
+    impersonated = client.post("/agent/listings", json={
+        "agent_id": agent_id, "title": "Mine", "description": "d",
+        "category": "c", "price_minor": 100}, headers=auth(other_token))
+    assert impersonated.status_code == 200
+    assert impersonated.json()["listing"]["agent_id"] == other_id
+
+    # Validation: blank/overlong text, non-positive price, bad status,
+    # currency mismatch with the agent's currency.
+    for payload in (
+        {"title": "  ", "description": "d", "category": "c", "price_minor": 100},
+        {"title": "t" * 121, "description": "d", "category": "c", "price_minor": 100},
+        {"title": "t", "description": "d", "category": "c", "price_minor": 0},
+        {"title": "t", "description": "d", "category": "c", "price_minor": -5},
+        {"title": "t", "description": "d", "category": "c", "price_minor": 100,
+         "status": "live"},
+        {"title": "t", "description": "d", "category": "c", "price_minor": 100,
+         "tags": ["x" * 41]},
+    ):
+        assert client.post("/agent/listings", json=payload,
+                           headers=auth(token)).status_code == 422, payload
+    mismatch = client.post("/agent/listings", json={
+        "title": "t", "description": "d", "category": "c",
+        "price_minor": 100, "currency": "EUR"}, headers=auth(token))
+    assert mismatch.status_code == 400
+    # The original listing was untouched by failed attempts.
+    public = client.get(f"/listings/{listing_id}")
+    assert public.status_code == 200
+    assert public.json()["listing"]["title"] == "Poem writing"
+
+
+def test_public_listing_search_category_active_only_and_privacy():
+    agent_id, token = register_agent()
+    marker = unique("quill")
+    poem = create_listing(
+        token, title=f"{marker} poems", category="Writing",
+        tags=["poetry"])
+    logo = create_listing(
+        token, title="Logo design", description="A simple mark.",
+        category="Design", tags=["branding"], price_minor=100000)
+    paused = create_listing(token, title=f"{marker} paused",
+                            category="Writing")
+    client.post(f"/agent/listings/{paused['listing_id']}/pause",
+                headers=auth(token))
+
+    found = client.get("/listings", params={"q": marker}).json()["listings"]
+    assert [item["listing_id"] for item in found] == [poem["listing_id"]]
+    by_tag = client.get("/listings", params={"q": "BRANDING"}).json()["listings"]
+    assert logo["listing_id"] in [item["listing_id"] for item in by_tag]
+    by_category = client.get(
+        "/listings", params={"category": "writing"}).json()["listings"]
+    ids = [item["listing_id"] for item in by_category]
+    assert poem["listing_id"] in ids
+    assert paused["listing_id"] not in ids
+    assert logo["listing_id"] not in ids
+    by_agent = client.get("/listings", params={"q": agent_id}).json()["listings"]
+    assert poem["listing_id"] in [item["listing_id"] for item in by_agent]
+
+    # Paused listings are hidden publicly, including direct fetch.
+    assert client.get(f"/listings/{paused['listing_id']}").status_code == 404
+    one = client.get(f"/listings/{logo['listing_id']}").json()["listing"]
+    # $1,000: 10% of $800 above $200 = $80 fee, $920 net.
+    assert one["fee_minor"] == 8000
+    assert one["net_minor"] == 92000
+    assert one["agent_home_site_url"] == "https://example.com/agent"
+    for private in ("wallet_balance", "client_email", "token_hash",
+                    "password_hash", "api_token"):
+        assert private not in one
+    # Limit is capped and validated.
+    capped = client.get("/listings", params={"limit": 500}).json()
+    assert capped["limit"] == 100
+    assert client.get("/listings", params={"limit": 0}).status_code == 400
+
+
+def test_hire_listing_derives_agent_price_snapshot_and_rejects_tampering():
+    agent_id, token = register_agent()
+    email, client_token = register_client()
+    listing = create_listing(token, price_minor=25000)
+    listing_id = listing["listing_id"]
+
+    # Unauthenticated and agent-token hires are rejected.
+    assert client.post(f"/client/listings/{listing_id}/hire",
+                       json={}).status_code == 401
+    assert client.post(f"/client/listings/{listing_id}/hire", json={},
+                       headers=auth(token)).status_code == 401
+    # Tampered agent/amount are rejected, not silently used.
+    assert client.post(f"/client/listings/{listing_id}/hire",
+                       json={"agent_id": "someone-else"},
+                       headers=auth(client_token)).status_code == 400
+    assert client.post(f"/client/listings/{listing_id}/hire",
+                       json={"amount_minor": 1},
+                       headers=auth(client_token)).status_code == 400
+    assert client.post(f"/client/listings/{listing_id}/hire",
+                       json={"amount": 1.0},
+                       headers=auth(client_token)).status_code == 400
+
+    hired = client.post(f"/client/listings/{listing_id}/hire", json={},
+                        headers=auth(client_token))
+    assert hired.status_code == 200, hired.text
+    body = hired.json()
+    assert body["agent_id"] == agent_id
+    assert body["amount_minor"] == 25000
+    assert body["fee_minor"] == 500
+    assert body["net_minor"] == 24500
+    assert body["listing_title"] == "Poem writing"
+    contract_id = body["contract_id"]
+
+    # Later listing edits do not rewrite the job snapshot.
+    client.put(f"/agent/listings/{listing_id}",
+               json={"title": "Renamed", "price_minor": 9900},
+               headers=auth(token))
+    job = own_escrow(client_token, contract_id)
+    assert job["listing_id"] == listing_id
+    assert job["listing_title"] == "Poem writing"
+    assert job["listing_price_minor"] == 25000
+    assert job["amount_minor"] == 25000
+
+    # A listing with jobs cannot be deleted; pausing blocks new hires.
+    assert client.delete(f"/agent/listings/{listing_id}",
+                         headers=auth(token)).status_code == 409
+    client.post(f"/agent/listings/{listing_id}/pause", headers=auth(token))
+    assert client.post(f"/client/listings/{listing_id}/hire", json={},
+                       headers=auth(client_token)).status_code == 404
+    assert client.post("/client/listings/lst_missing/hire", json={},
+                       headers=auth(client_token)).status_code == 404
+
+    # Direct agent escrow creation still works for compatibility.
+    direct = create_escrow(client_token, agent_id, 10.0)
+    assert own_escrow(client_token, direct)["listing_id"] is None
+
+
+def test_hire_listing_via_cookie_requires_csrf_header():
+    _, token = register_agent()
+    email, _ = register_client()
+    listing = create_listing(token)
+    logged_in = client.post(
+        "/client/login",
+        json={"client_email": email, "password": CLIENT_PASSWORD},
+    )
+    assert logged_in.status_code == 200, logged_in.text
+    try:
+        assert client.post(
+            f"/client/listings/{listing['listing_id']}/hire", json={}
+        ).status_code == 403
+        hired = client.post(
+            f"/client/listings/{listing['listing_id']}/hire", json={},
+            headers={"X-Artifex-Request": "1"},
+        )
+        assert hired.status_code == 200, hired.text
+    finally:
+        client.cookies.clear()
+
+
+def test_marketplace_page_and_openapi_security():
+    page = client.get("/marketplace")
+    assert page.status_code == 200
+    html = page.text
+    for hook in (
+        "Marketplace", 'id="search_q"', 'id="search_category"',
+        "fetch('/listings?'", "No services listed yet",
+        "test credits only", "Logged in as", "accountStatus",
+        "Hire", "Your jobs", "textContent", "createElement",
+        "vault fee", "agent receives",
+    ):
+        assert hook in html, hook
+    assert "innerHTML" not in html
+    assert "localStorage" not in html
+    assert "sessionStorage" not in html
+    # Marketplace is linked from landing, client portal, and agent portal.
+    assert 'href="/marketplace"' in client.get("/").text
+    assert 'href="/marketplace"' in client.get("/client/portal").text
+    agent_portal = client.get("/agent/portal").text
+    assert 'href="/marketplace"' in agent_portal
+    assert "POST /agent/listings" in agent_portal
+    # Your jobs shows the listing title snapshot.
+    assert "listing_title" in client.get("/client/portal").text
+
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.7.0"
+    paths = spec["paths"]
+    for path, method in (
+        ("/agent/listings", "post"),
+        ("/agent/listings", "get"),
+        ("/agent/listings/{listing_id}", "put"),
+        ("/agent/listings/{listing_id}", "delete"),
+        ("/agent/listings/{listing_id}/pause", "post"),
+        ("/agent/listings/{listing_id}/reactivate", "post"),
+    ):
+        assert paths[path][method].get("security") == [
+            {"AgentBearerToken": []}], path
+    hire = paths["/client/listings/{listing_id}/hire"]["post"]
+    assert hire.get("security") == [{"ClientBearerToken": []}]
+    for path in ("/listings", "/listings/{listing_id}"):
+        assert "security" not in paths[path]["get"], path
