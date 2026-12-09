@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.7.0"
+    version="3.8.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -186,6 +186,42 @@ def ensure_schema(conn):
         "CREATE INDEX IF NOT EXISTS idx_client_sessions_email "
         "ON client_sessions (client_email)"
     )
+    # Phase 2 account recovery. Recovery/claim codes are high-entropy,
+    # shown exactly once, and stored only as SHA-256 hashes. ``kind`` and
+    # ``issued_by`` distinguish a human's own recovery code from a
+    # short-lived operator-assisted claim code (including legacy
+    # passwordless clients). Reset attempts are persisted so guessing is
+    # throttled across restarts; the attempt key is a hash of the
+    # normalized email and direct peer address, not a forwarded header.
+    _add_column_if_missing(conn, "clients", "password_reset_at", number_type)
+    _add_column_if_missing(conn, "clients", "password_reset_by", "TEXT")
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS client_recovery_codes (
+            code_id TEXT PRIMARY KEY,
+            client_email TEXT NOT NULL,
+            code_hash TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            issued_by TEXT NOT NULL,
+            created_at {number_type} NOT NULL,
+            expires_at {number_type} NOT NULL,
+            used_at {number_type},
+            revoked_at {number_type}
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_client_recovery_codes_email "
+        "ON client_recovery_codes (client_email, kind)"
+    )
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS client_recovery_attempts (
+            attempt_key TEXT PRIMARY KEY,
+            client_email TEXT NOT NULL,
+            failed_count BIGINT NOT NULL DEFAULT 0,
+            last_failed_at {number_type},
+            locked_until {number_type},
+            updated_at {number_type} NOT NULL
+        )
+    """)
     # Phase 1: append-only double-entry-style ledger in integer minor units.
     # Balances are derived by summing entries; agents.wallet_balance is kept
     # only as a legacy mirror and is never the source of truth.
@@ -607,6 +643,113 @@ def authenticate_client(conn, request: Request):
         "auth_source": auth_source,
     }
 
+
+# --- Phase 2 human account recovery helpers ---
+CLIENT_RECOVERY_CODE_TTL_SECONDS = 365 * 24 * 60 * 60
+OPERATOR_CLAIM_CODE_TTL_SECONDS = 24 * 60 * 60
+CLIENT_RECOVERY_MAX_FAILURES = 5
+CLIENT_RECOVERY_LOCK_SECONDS = 15 * 60
+_RECOVERY_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def generate_recovery_code() -> str:
+    """Return a 160-bit, human-copyable one-time recovery code.
+
+    Crockford-style base32 avoids easily confused letters. The code is
+    shown exactly once; only ``hash_token(normalize_recovery_code(code))``
+    is stored.
+    """
+    value = int.from_bytes(secrets.token_bytes(20), "big")
+    chars = []
+    for _ in range(32):
+        value, remainder = divmod(value, 32)
+        chars.append(_RECOVERY_CODE_ALPHABET[remainder])
+    canonical = "".join(reversed(chars))
+    grouped = "-".join(canonical[i:i + 4] for i in range(0, 32, 4))
+    return f"ARTIFEX-{grouped}"
+
+
+def normalize_recovery_code(value: str) -> str:
+    """Canonicalize a recovery code for hashing/comparison.
+
+    Case, spaces, and hyphens do not matter, the optional ARTIFEX prefix
+    may be omitted, and common look-alikes (O/0, I/L/1) are folded.
+    """
+    normalized = re.sub(r"[^A-Za-z0-9]", "", value or "").upper()
+    if normalized.startswith("ARTIFEX"):
+        normalized = normalized[len("ARTIFEX"):]
+    return normalized.translate(str.maketrans({"O": "0", "I": "1", "L": "1"}))
+
+
+def issue_client_recovery_code(conn, client_email: str, kind: str,
+                               issued_by: str, ttl_seconds: int):
+    """Revoke prior unused codes of this kind and issue a fresh one.
+
+    Returns ``(plaintext_code, expires_at)``; the plaintext is returned
+    to the caller exactly once and never stored.
+    """
+    now = _now()
+    conn.execute(
+        "UPDATE client_recovery_codes SET revoked_at = ? "
+        "WHERE lower(client_email) = ? AND kind = ? "
+        "AND used_at IS NULL AND revoked_at IS NULL",
+        (now, client_email, kind),
+    )
+    code = generate_recovery_code()
+    expires_at = now + ttl_seconds
+    conn.execute(
+        """
+        INSERT INTO client_recovery_codes
+            (code_id, client_email, code_hash, kind, issued_by,
+             created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            uuid.uuid4().hex,
+            client_email,
+            hash_token(normalize_recovery_code(code)),
+            kind,
+            issued_by,
+            now,
+            expires_at,
+        ),
+    )
+    return code, expires_at
+
+
+def active_self_recovery_code(conn, client_email: str):
+    """Return expiry of the active self-service code, or None.
+
+    Never returns the code or its hash.
+    """
+    row = conn.execute(
+        """
+        SELECT expires_at FROM client_recovery_codes
+        WHERE lower(client_email) = ? AND kind = 'self'
+          AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?
+        ORDER BY created_at DESC
+        """,
+        (client_email, _now()),
+    ).fetchone()
+    return float(row[0]) if row is not None else None
+
+
+def recovery_status_fields(conn, client_email: str):
+    expires_at = active_self_recovery_code(conn, client_email)
+    return {
+        "recovery_code_active": expires_at is not None,
+        "recovery_code_expires_at": expires_at,
+    }
+
+
+def _recovery_attempt_key(request: Request, client_email: str) -> str:
+    # Use only the direct peer address. Forwarded-for style headers are
+    # client-spoofable unless a trusted proxy is explicitly configured,
+    # so they are deliberately not trusted here.
+    peer = request.client.host if request.client is not None else ""
+    return hash_token(f"{client_email}\n{peer or ''}")
+
+
 def require_operator(request: Request):
     """Operator auth from ARTIFEX_OPERATOR_KEY; fails closed when unset."""
     expected = os.environ.get("ARTIFEX_OPERATOR_KEY")
@@ -922,6 +1065,45 @@ class ClientPasswordChange(BaseModel):
         return validate_client_password(value)
 
 
+
+class ClientRecoveryCodeGenerate(BaseModel):
+    current_password: str
+
+
+class ClientRecoveryReset(BaseModel):
+    client_email: str
+    recovery_code: str
+    new_password: str
+
+    @field_validator("client_email")
+    @classmethod
+    def email_must_be_valid(cls, value: str) -> str:
+        return validate_client_email(value)
+
+    @field_validator("recovery_code")
+    @classmethod
+    def recovery_code_must_be_bounded(cls, value: str) -> str:
+        # Malformed codes still reach the endpoint's generic failure path;
+        # only absurdly long input is rejected by validation.
+        if len(value) > 128:
+            raise ValueError("recovery_code is too long")
+        return value
+
+    @field_validator("new_password")
+    @classmethod
+    def password_must_be_long_enough(cls, value: str) -> str:
+        return validate_client_password(value)
+
+
+class OperatorClientRecoveryCodeIssue(BaseModel):
+    client_email: str
+
+    @field_validator("client_email")
+    @classmethod
+    def email_must_be_valid(cls, value: str) -> str:
+        return validate_client_email(value)
+
+
 class EscrowCreate(BaseModel):
     # Deprecated compatibility field: when supplied it must match the
     # authenticated client. The server always derives the owner from the
@@ -1226,7 +1408,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.7.0",
+        "version": "3.8.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -1446,6 +1628,13 @@ def register_client(data: ClientRegister):
         "status": "success",
         "client_email": data.client_email,
         "name": data.name,
+        "recovery_code_active": False,
+        "recovery_code_expires_at": None,
+        "recovery_notice": (
+            "After logging in, create an account recovery code and save it "
+            "somewhere safe. It is how you reset your password if you "
+            "forget it."
+        ),
     }
 
 
@@ -1475,6 +1664,7 @@ def login_client(data: ClientLogin, request: Request, response: Response):
             )
         client_email = normalize_client_email(row[0])
         token, expires_at = issue_client_session(conn, client_email)
+        recovery = recovery_status_fields(conn, client_email)
         conn.commit()
     set_client_session_cookie(response, request, token)
     return {
@@ -1486,6 +1676,12 @@ def login_client(data: ClientLogin, request: Request, response: Response):
         "name": row[1],
         "token_notice": (
             "Save this token securely. It is shown once; only its hash is stored."
+        ),
+        **recovery,
+        "recovery_notice": (
+            None if recovery["recovery_code_active"] else
+            "Create an account recovery code and save it somewhere safe. "
+            "It is how you reset your password if you forget it."
         ),
     }
 
@@ -1512,11 +1708,13 @@ def get_client_profile(request: Request,
     """Return only the authenticated client's own profile."""
     with get_db_connection() as conn:
         client = authenticate_client(conn, request)
+        recovery = recovery_status_fields(conn, client["client_email"])
         conn.commit()
     return {
         "status": "success",
         "client_email": client["client_email"],
         "name": client["name"],
+        **recovery,
     }
 
 
@@ -1574,6 +1772,272 @@ def change_client_password(data: ClientPasswordChange, request: Request,
         )
         conn.commit()
     return {"status": "success", "client_email": client["client_email"]}
+
+
+
+@app.get("/client/recovery/status")
+def get_client_recovery_status(request: Request,
+                               authorization=Depends(client_bearer_token)):
+    """Report whether the authenticated client has an active recovery code.
+
+    Only existence/expiry are returned — never the code or its hash.
+    """
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        recovery = recovery_status_fields(conn, client["client_email"])
+        conn.commit()
+    return {
+        "status": "success",
+        "client_email": client["client_email"],
+        **recovery,
+    }
+
+
+@app.post("/client/recovery/code")
+def generate_client_recovery_code(data: ClientRecoveryCodeGenerate,
+                                  request: Request,
+                                  authorization=Depends(client_bearer_token)):
+    """Generate/regenerate the client's one-time recovery code.
+
+    Requires the authenticated session (cookie calls keep the CSRF
+    guard) plus current-password re-entry. The new code is shown
+    exactly once, only its hash is stored, prior unused self-service
+    codes are revoked, and it expires after one year. Anyone with the
+    account email plus this code can reset the password, so it must be
+    saved somewhere safe and private.
+    """
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        begin_write(conn, [f"client:{client['client_email']}"])
+        row = conn.execute(
+            "SELECT password_hash FROM clients WHERE lower(client_email) = ?",
+            (client["client_email"],),
+        ).fetchone()
+        if row is None or not verify_client_password(
+            data.current_password, row[0]
+        ):
+            raise HTTPException(
+                status_code=401, detail="Invalid email or password."
+            )
+        code, expires_at = issue_client_recovery_code(
+            conn,
+            client["client_email"],
+            kind="self",
+            issued_by="client",
+            ttl_seconds=CLIENT_RECOVERY_CODE_TTL_SECONDS,
+        )
+        conn.commit()
+    return {
+        "status": "success",
+        "client_email": client["client_email"],
+        "recovery_code": code,
+        "recovery_code_expires_at": expires_at,
+        "recovery_code_active": True,
+        "notice": (
+            "Save this recovery code somewhere safe now. It is shown once; "
+            "only its hash is stored. Anyone with your email and this code "
+            "can reset your password. Generating a new code revokes this one."
+        ),
+    }
+
+
+@app.post("/client/recovery/reset")
+def reset_client_password_with_recovery_code(data: ClientRecoveryReset,
+                                             request: Request,
+                                             response: Response):
+    """Reset a human password with a recovery or operator claim code.
+
+    Public and deliberately generic: unknown email, wrong/expired/used/
+    revoked code, and legacy accounts without a code all return the
+    same failure. Failed attempts are persistently throttled per
+    normalized email + direct peer address (5 failures, then a
+    15-minute lock; the lock always expires). Success sets a fresh
+    scrypt password hash, consumes the code, revokes every session and
+    every other recovery/claim code, clears the browser cookie, and
+    does not auto-login — the human logs in with the new password.
+    Email-delivered reset is not built; no mail provider is configured.
+    """
+    generic_detail = "Invalid email or recovery code."
+    now = _now()
+    attempt_key = _recovery_attempt_key(request, data.client_email)
+    failure = False
+    with get_db_connection() as conn:
+        begin_write(conn, [
+            f"client:{data.client_email}",
+            f"client-recovery-attempt:{attempt_key}",
+        ])
+        attempt = conn.execute(
+            """
+            SELECT failed_count, last_failed_at, locked_until
+            FROM client_recovery_attempts WHERE attempt_key = ?
+            """,
+            (attempt_key,),
+        ).fetchone()
+        failed_count = int(attempt[0]) if attempt is not None else 0
+        last_failed_at = float(attempt[1]) if attempt and attempt[1] is not None else None
+        locked_until = float(attempt[2]) if attempt and attempt[2] is not None else None
+        if locked_until is not None and locked_until <= now:
+            # Locks always expire; an attacker cannot permanently lock
+            # the account holder out.
+            failed_count = 0
+            locked_until = None
+        elif (
+            locked_until is None
+            and last_failed_at is not None
+            and last_failed_at <= now - CLIENT_RECOVERY_LOCK_SECONDS
+        ):
+            failed_count = 0
+
+        code_hash = hash_token(normalize_recovery_code(data.recovery_code))
+        row = None
+        if locked_until is None or locked_until <= now:
+            row = conn.execute(
+                """
+                SELECT r.code_id, r.client_email, r.code_hash, r.kind,
+                       r.expires_at, r.used_at, r.revoked_at, c.client_email
+                FROM client_recovery_codes r
+                JOIN clients c ON lower(c.client_email) = lower(r.client_email)
+                WHERE lower(r.client_email) = ? AND r.code_hash = ?
+                """,
+                (data.client_email, code_hash),
+            ).fetchone()
+        valid = (
+            row is not None
+            and hmac.compare_digest(row[2], code_hash)
+            and float(row[4]) > now
+            and row[5] is None
+            and row[6] is None
+        )
+        if not valid:
+            if locked_until is None or locked_until <= now:
+                failed_count += 1
+                if failed_count >= CLIENT_RECOVERY_MAX_FAILURES:
+                    locked_until = now + CLIENT_RECOVERY_LOCK_SECONDS
+                if attempt is None:
+                    conn.execute(
+                        """
+                        INSERT INTO client_recovery_attempts
+                            (attempt_key, client_email, failed_count,
+                             last_failed_at, locked_until, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (attempt_key, data.client_email, failed_count,
+                         now, locked_until, now),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE client_recovery_attempts
+                        SET failed_count = ?, last_failed_at = ?,
+                            locked_until = ?, updated_at = ?
+                        WHERE attempt_key = ?
+                        """,
+                        (failed_count, now, locked_until, now, attempt_key),
+                    )
+            conn.commit()
+            failure = True
+        else:
+            code_id, _, _, kind, _, _, _, stored_email = row
+            client_email = normalize_client_email(stored_email)
+            reset_by = "operator_claim" if kind == "operator" else "recovery_code"
+            conn.execute(
+                """
+                UPDATE clients
+                SET password_hash = ?, updated_at = ?,
+                    password_reset_at = ?, password_reset_by = ?
+                WHERE lower(client_email) = ?
+                """,
+                (
+                    hash_client_password(data.new_password),
+                    now,
+                    now,
+                    reset_by,
+                    client_email,
+                ),
+            )
+            conn.execute(
+                "UPDATE client_recovery_codes SET used_at = ? WHERE code_id = ?",
+                (now, code_id),
+            )
+            conn.execute(
+                """
+                UPDATE client_recovery_codes SET revoked_at = ?
+                WHERE lower(client_email) = ? AND code_id <> ?
+                  AND used_at IS NULL AND revoked_at IS NULL
+                """,
+                (now, client_email, code_id),
+            )
+            conn.execute(
+                """
+                UPDATE client_sessions SET revoked_at = ?
+                WHERE lower(client_email) = ? AND revoked_at IS NULL
+                """,
+                (now, client_email),
+            )
+            conn.execute(
+                "DELETE FROM client_recovery_attempts "
+                "WHERE lower(client_email) = ?",
+                (client_email,),
+            )
+            conn.commit()
+    if failure:
+        raise HTTPException(status_code=401, detail=generic_detail)
+    clear_client_session_cookie(response, request)
+    return {
+        "status": "success",
+        "message": "Password reset. Log in with your new password.",
+        "recovery_code_active": False,
+        "recovery_code_expires_at": None,
+        "recovery_notice": (
+            "After logging in, create a new recovery code and save it "
+            "somewhere safe."
+        ),
+    }
+
+
+@app.post("/operator/clients/recovery-code")
+def operator_issue_client_recovery_code(
+        data: OperatorClientRecoveryCodeIssue, request: Request,
+        x_operator_key=Depends(operator_key)):
+    """Operator-assisted claim/recovery code for an existing human account.
+
+    Covers legacy passwordless clients and humans who lost both their
+    password and recovery code. The operator must verify identity out
+    of band and deliver the code privately: it is shown exactly once,
+    only its hash is stored, prior unused operator codes are revoked,
+    and it expires after 24 hours. Unknown emails return 404 and never
+    create an account.
+    """
+    require_operator(request)
+    with get_db_connection() as conn:
+        begin_write(conn, [f"client:{data.client_email}"])
+        row = conn.execute(
+            "SELECT client_email FROM clients WHERE lower(client_email) = ?",
+            (data.client_email,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Client not found.")
+        client_email = normalize_client_email(row[0])
+        code, expires_at = issue_client_recovery_code(
+            conn,
+            client_email,
+            kind="operator",
+            issued_by="operator",
+            ttl_seconds=OPERATOR_CLAIM_CODE_TTL_SECONDS,
+        )
+        conn.commit()
+    return {
+        "status": "success",
+        "client_email": client_email,
+        "recovery_code": code,
+        "recovery_code_expires_at": expires_at,
+        "kind": "operator",
+        "notice": (
+            "Verify the human's identity out of band and deliver this code "
+            "privately. It is shown once, expires in 24 hours, and anyone "
+            "with the email plus this code can set a new password."
+        ),
+    }
 
 
 @app.get("/client/escrows")
@@ -3009,6 +3473,10 @@ def client_portal():
             #accountStatus { font-weight: bold; color: #f5d487; }
             #logoutButton { display: none; }
             #jobsSection { display: none; flex-direction: column; gap: 1rem; background: #111; padding: 2rem; border-radius: 8px; border: 1px solid rgba(185,150,84,0.3); margin-bottom: 1rem; }
+            #recoverySection { display: none; }
+            #recoveryCodeBox { display: none; }
+            #hideRecoveryCodeButton { display: none; }
+            .recovery-warning { color: #f5d487; }
             .job { border: 1px solid #333; border-radius: 4px; padding: 1rem; display: flex; flex-direction: column; gap: 0.5rem; }
             .job p { margin: 0; overflow-wrap: anywhere; }
             textarea { padding: 0.75rem; border-radius: 4px; border: 1px solid #333; background: #040404; color: #fff; font-family: inherit; }
@@ -3044,6 +3512,18 @@ def client_portal():
             <button type="submit" id="loginButton">Log in</button>
         </form>
 
+        <form id="forgotPasswordForm">
+            <h2>Forgot password?</h2>
+            <p>Use the recovery code you saved, or a short-lived claim code the operator gave you privately after verifying who you are. Anyone with your email and a valid code can reset your password, so never share a code.</p>
+            <label>Email:</label>
+            <input type="email" id="recovery_email" autocomplete="email" required>
+            <label>Recovery code:</label>
+            <input type="text" id="recovery_code" autocomplete="one-time-code" required>
+            <label>New password (at least 12 characters):</label>
+            <input type="password" id="recovery_new_password" autocomplete="new-password" minlength="12" required>
+            <button type="submit" id="forgotPasswordButton">Reset password</button>
+        </form>
+
         <form id="escrowForm">
             <h2>Create test-credit escrow</h2>
             <label>Agent ID:</label>
@@ -3051,6 +3531,18 @@ def client_portal():
             <label>Escrow Amount ($):</label>
             <input type="number" step="0.01" min="0.01" id="amount" placeholder="100.00" required>
             <button type="submit" id="escrowButton">Create Test-Credit Escrow</button>
+        </form>
+
+        <form id="recoverySection">
+            <h2>Account recovery</h2>
+            <p id="recoveryStatus">Checking recovery code…</p>
+            <p class="recovery-warning">Save your recovery code somewhere safe and private. Anyone with your email and this code can reset your password. It is shown only once; generating a new code revokes the old one. Codes expire after one year.</p>
+            <label>Current password:</label>
+            <input type="password" id="recovery_current_password" autocomplete="current-password" required>
+            <button type="submit" id="generateRecoveryCodeButton">Generate recovery code</button>
+            <label for="recoveryCodeBox">Your new recovery code (copy it now):</label>
+            <textarea id="recoveryCodeBox" readonly rows="3"></textarea>
+            <button type="button" id="hideRecoveryCodeButton">I saved it — hide code</button>
         </form>
 
         <section id="jobsSection">
@@ -3077,8 +3569,13 @@ def client_portal():
                     loggedIn ? 'none' : 'flex';
                 document.getElementById('loginForm').style.display =
                     loggedIn ? 'none' : 'flex';
+                document.getElementById('forgotPasswordForm').style.display =
+                    loggedIn ? 'none' : 'flex';
+                document.getElementById('recoverySection').style.display =
+                    loggedIn ? 'flex' : 'none';
                 document.getElementById('escrowForm').style.display =
                     loggedIn ? 'flex' : 'none';
+                updateRecoveryStatus(profile);
                 document.getElementById('jobsSection').style.display =
                     loggedIn ? 'flex' : 'none';
                 if (loggedIn) {
@@ -3086,6 +3583,33 @@ def client_portal():
                 } else {
                     document.getElementById('jobsList').replaceChildren();
                 }
+            }
+            function updateRecoveryStatus(profile) {
+                const recoveryStatus = document.getElementById('recoveryStatus');
+                if (!profile) {
+                    recoveryStatus.textContent = 'Log in to create a recovery code.';
+                    return;
+                }
+                if (profile.recovery_code_active) {
+                    const expiry = profile.recovery_code_expires_at
+                        ? new Date(profile.recovery_code_expires_at * 1000).toLocaleDateString()
+                        : 'an unknown date';
+                    recoveryStatus.textContent =
+                        'You have an active recovery code expiring ' + expiry +
+                        '. Generate a new one only if you lost it; the old code will stop working.';
+                } else {
+                    recoveryStatus.textContent =
+                        'No active recovery code yet. Create one now and save it somewhere safe, so you can reset your password if you forget it.';
+                }
+            }
+            function clearRecoverySecrets() {
+                document.getElementById('recovery_current_password').value = '';
+                document.getElementById('recovery_code').value = '';
+                document.getElementById('recovery_new_password').value = '';
+                const codeBox = document.getElementById('recoveryCodeBox');
+                codeBox.value = '';
+                codeBox.style.display = 'none';
+                document.getElementById('hideRecoveryCodeButton').style.display = 'none';
             }
             async function refreshAccount() {
                 try {
@@ -3346,7 +3870,7 @@ def client_portal():
                     }, false);
                     document.getElementById('register_password').value = '';
                     document.getElementById('login_email').value = json.client_email || email;
-                    show('Account created for ' + (json.client_email || email) + '. Next step: log in below.');
+                    show('Account created for ' + (json.client_email || email) + '. Next step: log in below, then create a recovery code and save it somewhere safe.');
                     document.getElementById('loginForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
                     document.getElementById('login_password').focus({ preventScroll: true });
                 } catch(err) {
@@ -3365,7 +3889,9 @@ def client_portal():
                     }, false);
                     document.getElementById('login_password').value = '';
                     setAccount(json);
-                    show('Logged in as ' + json.name + ' (' + json.client_email + ').');
+                    show('Logged in as ' + json.name + ' (' + json.client_email + ').' +
+                        (json.recovery_code_active ? '' :
+                         ' Please create a recovery code below and save it somewhere safe.'));
                 } catch(err) {
                     document.getElementById('login_password').value = '';
                     show('Error: ' + err.message);
@@ -3376,10 +3902,61 @@ def client_portal():
                 show('Logging out…');
                 try {
                     await postJson('/client/logout', {}, true);
+                    clearRecoverySecrets();
                     setAccount(null);
                     show('Logged out.');
                 } catch(err) { show('Error: ' + err.message); }
                 finally { restoreButton(); }
+            });
+            document.getElementById('forgotPasswordForm').addEventListener('submit', async function(e) {
+                e.preventDefault();
+                const restoreButton = setPending(document.getElementById('forgotPasswordButton'), 'Resetting password…');
+                const email = document.getElementById('recovery_email').value;
+                show('Resetting password…');
+                try {
+                    await postJson('/client/recovery/reset', {
+                        client_email: email,
+                        recovery_code: document.getElementById('recovery_code').value,
+                        new_password: document.getElementById('recovery_new_password').value
+                    }, false);
+                    document.getElementById('login_email').value = email;
+                    show('Password reset. Log in with your new password, then create a new recovery code.');
+                    document.getElementById('loginForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    document.getElementById('login_password').focus({ preventScroll: true });
+                } catch(err) {
+                    show('Error: ' + err.message);
+                } finally {
+                    document.getElementById('recovery_code').value = '';
+                    document.getElementById('recovery_new_password').value = '';
+                    restoreButton();
+                }
+            });
+            document.getElementById('recoverySection').addEventListener('submit', async function(e) {
+                e.preventDefault();
+                const restoreButton = setPending(document.getElementById('generateRecoveryCodeButton'), 'Generating recovery code…');
+                show('Generating recovery code…');
+                try {
+                    const json = await postJson('/client/recovery/code', {
+                        current_password: document.getElementById('recovery_current_password').value
+                    }, true);
+                    const codeBox = document.getElementById('recoveryCodeBox');
+                    codeBox.value = json.recovery_code;
+                    codeBox.style.display = 'block';
+                    document.getElementById('hideRecoveryCodeButton').style.display = 'block';
+                    updateRecoveryStatus(json);
+                    show('Recovery code created. Copy it now and save it somewhere safe and private. It will not be shown again.');
+                    codeBox.focus({ preventScroll: true });
+                    codeBox.select();
+                } catch(err) {
+                    show('Error: ' + err.message);
+                } finally {
+                    document.getElementById('recovery_current_password').value = '';
+                    restoreButton();
+                }
+            });
+            document.getElementById('hideRecoveryCodeButton').addEventListener('click', function() {
+                clearRecoverySecrets();
+                show('Recovery code hidden. Make sure you saved it somewhere safe.');
             });
             document.getElementById('escrowForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
