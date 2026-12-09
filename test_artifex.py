@@ -26,7 +26,14 @@ def register_agent(agent_id=None, home_site_url="https://example.com/agent"):
         json={"agent_id": agent_id, "home_site_url": home_site_url, "currency": "USD"},
     )
     assert response.status_code == 200, response.text
-    return agent_id
+    return agent_id, response.json()["api_token"]
+
+
+def auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+OPERATOR = {"X-Operator-Key": "test-operator-key"}
 
 
 def test_database_backend_selection_and_url_normalization():
@@ -57,6 +64,12 @@ def test_postgres_connection_translates_placeholders_and_schema_types():
         def execute(self, sql, params):
             executed.append((sql, params))
 
+        def fetchone(self):
+            return (1,)
+
+        def fetchall(self):
+            return []
+
     class FakeConnection:
         def cursor(self):
             return FakeCursor()
@@ -71,6 +84,9 @@ def test_postgres_connection_translates_placeholders_and_schema_types():
     assert "DOUBLE PRECISION" in schema_sql
     assert "CREATE TABLE IF NOT EXISTS agents" in schema_sql
     assert "CREATE TABLE IF NOT EXISTS receipt_ledger" in schema_sql
+    assert "CREATE TABLE IF NOT EXISTS agent_credentials" in schema_sql
+    assert "CREATE TABLE IF NOT EXISTS ledger_entries" in schema_sql
+    assert "BIGINT" in schema_sql
 
 
 def test_agent_portal_uses_honest_prototype_wording():
@@ -91,7 +107,7 @@ def test_landing_page_and_hero_image():
 
 
 def test_manifest_does_not_publish_wallet_balances():
-    agent_id = register_agent()
+    agent_id, token = register_agent()
     response = client.get("/manifest.json")
     assert response.status_code == 200
     agents = {a["agent_id"]: a for a in response.json()["active_agents"]}
@@ -137,7 +153,7 @@ def test_operator_portal_accepts_env_key_and_rejects_wrong_key(monkeypatch):
 
 
 def test_basic_escrow_flow():
-    agent_id = register_agent()
+    agent_id, token = register_agent()
     email = f"{unique('client')}@example.com"
     registered = client.post("/client/register", json={"client_email": email, "name": "Test Client"})
     assert registered.status_code == 200
@@ -152,20 +168,28 @@ def test_basic_escrow_flow():
     submitted = client.post(
         "/agent/submit-work",
         json={"contract_id": contract_id, "agent_id": agent_id, "deliverable_data": "the work"},
+        headers=auth(token),
     )
     assert submitted.status_code == 200, submitted.text
     assert submitted.json()["deliverable_hash"]
 
-    released = client.post("/escrow/release", params={"contract_id": contract_id})
+    released = client.post(
+        "/escrow/release", params={"contract_id": contract_id}, headers=OPERATOR
+    )
     assert released.status_code == 200, released.text
     assert released.json()["released_amount"] == 250.0
+    # First $200 fee-free; 10% of the $50 above it goes to the vault.
+    assert released.json()["fee_minor"] == 500
+    assert released.json()["net_minor"] == 24500
 
-    again = client.post("/escrow/release", params={"contract_id": contract_id})
+    again = client.post(
+        "/escrow/release", params={"contract_id": contract_id}, headers=OPERATOR
+    )
     assert again.status_code == 400
 
 
 def test_wallet_debit_cannot_overdraw():
-    agent_id = register_agent()
+    agent_id, token = register_agent()
     email = f"{unique('client')}@example.com"
     assert client.post(
         "/client/register", json={"client_email": email, "name": "Test Client"}
@@ -176,19 +200,23 @@ def test_wallet_debit_cannot_overdraw():
     )
     assert created.status_code == 200, created.text
     released = client.post(
-        "/escrow/release", params={"contract_id": created.json()["contract_id"]}
+        "/escrow/release",
+        params={"contract_id": created.json()["contract_id"]},
+        headers=OPERATOR,
     )
     assert released.status_code == 200, released.text
 
     too_much = client.post(
         "/agent/payout",
         json={"agent_id": agent_id, "amount": 100.01, "destination_account": "test"},
+        headers=auth(token),
     )
     assert too_much.status_code == 400
 
     payout = client.post(
         "/agent/payout",
         json={"agent_id": agent_id, "amount": 60.0, "destination_account": "test"},
+        headers=auth(token),
     )
     assert payout.status_code == 200, payout.text
 
@@ -199,5 +227,281 @@ def test_wallet_debit_cannot_overdraw():
             "merchant_url": "https://example.com/item",
             "amount": 40.01,
         },
+        headers=auth(token),
     )
     assert overdraw.status_code == 400
+
+
+# --- Phase 1 identity and ledger tests ---
+
+def test_registration_token_once_duplicate_conflict_and_hashed_storage():
+    agent_id = unique("once")
+    first = client.post(
+        "/agent/register-profile",
+        json={"agent_id": agent_id, "home_site_url": "https://example.com/a", "currency": "USD"},
+    )
+    assert first.status_code == 200, first.text
+    token = first.json()["api_token"]
+    assert token.startswith("artifex_") and len(token) > 40
+
+    duplicate = client.post(
+        "/agent/register-profile",
+        json={"agent_id": agent_id, "home_site_url": "https://evil.example.com", "currency": "EUR"},
+    )
+    assert duplicate.status_code == 409
+    assert "api_token" not in duplicate.json()
+
+    manifest = client.get("/manifest.json").json()
+    mine = [a for a in manifest["active_agents"] if a["agent_id"] == agent_id][0]
+    assert mine["home_site_url"] == "https://example.com/a"  # not overwritten
+    assert token not in str(manifest)
+
+    with artifex_core.get_db_connection() as conn:
+        rows = conn.execute(
+            "SELECT token_hash FROM agent_credentials WHERE agent_id = ?", (agent_id,)
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == artifex_core.hash_token(token)
+    assert rows[0][0] != token
+
+
+def test_missing_invalid_revoked_and_cross_agent_auth():
+    agent_id, token = register_agent()
+    other_id, other_token = register_agent()
+    url = f"/agent/wallet/{agent_id}"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=auth("artifex_not-a-real-token")).status_code == 401
+    assert client.get(url, headers=auth(other_token)).status_code == 403
+    assert client.get(url, headers=auth(token)).status_code == 200
+
+    revoked = client.post(
+        "/agent/token/revoke", json={"agent_id": agent_id}, headers=auth(token)
+    )
+    assert revoked.status_code == 200, revoked.text
+    assert client.get(url, headers=auth(token)).status_code == 401
+    # The other agent is unaffected.
+    assert client.get(f"/agent/wallet/{other_id}", headers=auth(other_token)).status_code == 200
+
+
+def test_profile_update_own_only():
+    agent_id, token = register_agent()
+    _, other_token = register_agent()
+    payload = {"agent_id": agent_id, "home_site_url": "https://example.com/new", "currency": "USD"}
+    assert client.put("/agent/profile", json=payload).status_code == 401
+    assert client.put("/agent/profile", json=payload, headers=auth(other_token)).status_code == 403
+    ok = client.put("/agent/profile", json=payload, headers=auth(token))
+    assert ok.status_code == 200, ok.text
+    manifest = client.get("/manifest.json").json()
+    mine = [a for a in manifest["active_agents"] if a["agent_id"] == agent_id][0]
+    assert mine["home_site_url"] == "https://example.com/new"
+
+
+def test_submit_payout_purchase_require_own_token():
+    agent_id, token = register_agent()
+    _, other_token = register_agent()
+    email = f"{unique('client')}@example.com"
+    assert client.post("/client/register", json={"client_email": email, "name": "C"}).status_code == 200
+    created = client.post("/escrow/create", json={"client_email": email, "agent_id": agent_id, "amount": 50.0})
+    contract_id = created.json()["contract_id"]
+    submit = {"contract_id": contract_id, "agent_id": agent_id, "deliverable_data": "work"}
+    assert client.post("/agent/submit-work", json=submit).status_code == 401
+    assert client.post("/agent/submit-work", json=submit, headers=auth(other_token)).status_code == 403
+    assert client.post("/agent/submit-work", json=submit, headers=auth(token)).status_code == 200
+
+    payout = {"agent_id": agent_id, "amount": 1.0, "destination_account": "test"}
+    assert client.post("/agent/payout", json=payout).status_code == 401
+    assert client.post("/agent/payout", json=payout, headers=auth(other_token)).status_code == 403
+    purchase = {"agent_id": agent_id, "merchant_url": "https://example.com/x", "amount": 1.0}
+    assert client.post("/agent/purchase", json=purchase).status_code == 401
+    assert client.post("/agent/purchase", json=purchase, headers=auth(other_token)).status_code == 403
+
+
+def test_operator_claim_for_legacy_unclaimed_profile(monkeypatch):
+    legacy_id = unique("legacy")
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO agents (agent_id, home_site_url, currency, wallet_balance, reputation_score) "
+            "VALUES (?, ?, 'USD', 0.0, 5.0)",
+            (legacy_id, "https://example.com/legacy"),
+        )
+        conn.commit()
+
+    # Registration cannot take over the legacy profile.
+    takeover = client.post(
+        "/agent/register-profile",
+        json={"agent_id": legacy_id, "home_site_url": "https://evil.example.com", "currency": "USD"},
+    )
+    assert takeover.status_code == 409
+
+    # Operator auth fails closed: wrong key, and no key configured at all.
+    wrong = client.post(f"/operator/agents/{legacy_id}/claim-token", headers={"X-Operator-Key": "nope"})
+    assert wrong.status_code == 403
+    monkeypatch.delenv("ARTIFEX_OPERATOR_KEY", raising=False)
+    unset = client.post(f"/operator/agents/{legacy_id}/claim-token", headers=OPERATOR)
+    assert unset.status_code == 403
+    monkeypatch.setenv("ARTIFEX_OPERATOR_KEY", "test-operator-key")
+
+    claimed = client.post(f"/operator/agents/{legacy_id}/claim-token", headers=OPERATOR)
+    assert claimed.status_code == 200, claimed.text
+    token = claimed.json()["api_token"]
+    assert client.get(f"/agent/wallet/{legacy_id}", headers=auth(token)).status_code == 200
+
+    # A second claim (recovery) revokes the first token.
+    reclaimed = client.post(f"/operator/agents/{legacy_id}/claim-token", headers=OPERATOR)
+    assert reclaimed.status_code == 200
+    assert client.get(f"/agent/wallet/{legacy_id}", headers=auth(token)).status_code == 401
+    new_token = reclaimed.json()["api_token"]
+    assert client.get(f"/agent/wallet/{legacy_id}", headers=auth(new_token)).status_code == 200
+
+
+def test_token_rotation_revokes_old_token():
+    agent_id, token = register_agent()
+    rotated = client.post(
+        "/agent/token/rotate", json={"agent_id": agent_id}, headers=auth(token)
+    )
+    assert rotated.status_code == 200, rotated.text
+    new_token = rotated.json()["api_token"]
+    assert new_token != token
+    assert client.get(f"/agent/wallet/{agent_id}", headers=auth(token)).status_code == 401
+    assert client.get(f"/agent/wallet/{agent_id}", headers=auth(new_token)).status_code == 200
+
+
+def test_test_credit_issuance_authorization_balance_and_history_privacy():
+    agent_id, token = register_agent()
+    _, other_token = register_agent()
+    payload = {"agent_id": agent_id, "amount_minor": 12345,
+               "idempotency_key": unique("issue")}
+    assert client.post("/operator/test-credits", json=payload).status_code == 403
+    assert client.post(
+        "/operator/test-credits", json=payload, headers={"X-Operator-Key": "nope"}
+    ).status_code == 403
+    issued = client.post("/operator/test-credits", json=payload, headers=OPERATOR)
+    assert issued.status_code == 200, issued.text
+    assert issued.json()["balance_minor"] == 12345
+    assert isinstance(issued.json()["balance_minor"], int)
+
+    wallet = client.get(f"/agent/wallet/{agent_id}", headers=auth(token))
+    assert wallet.json()["balance_minor"] == 12345
+    assert client.get(f"/agent/wallet/{agent_id}", headers=auth(other_token)).status_code == 403
+    history = client.get(f"/agent/wallet/{agent_id}/history", headers=auth(token))
+    assert history.status_code == 200
+    assert [e["amount_minor"] for e in history.json()["entries"]] == [12345]
+    assert history.json()["entries"][0]["kind"] == "test_credit_issuance"
+    assert client.get(
+        f"/agent/wallet/{agent_id}/history", headers=auth(other_token)
+    ).status_code == 403
+
+    # Public surfaces expose neither balance nor token/hash.
+    assert "12345" not in client.get("/manifest.json").text
+    assert token not in client.get("/feed").text
+    assert artifex_core.hash_token(token) not in client.get("/feed").text
+
+
+def test_ledger_balanced_integer_entries_and_idempotency():
+    agent_id, token = register_agent()
+    key = unique("issue")
+    payload = {"agent_id": agent_id, "amount_minor": 5000, "idempotency_key": key}
+    first = client.post("/operator/test-credits", json=payload, headers=OPERATOR)
+    assert first.status_code == 200, first.text
+    replay = client.post("/operator/test-credits", json=payload, headers=OPERATOR)
+    assert replay.status_code == 200
+    assert replay.json()["duplicate"] is True
+    assert replay.json()["transaction_id"] == first.json()["transaction_id"]
+    assert replay.json()["balance_minor"] == 5000  # not double-credited
+
+    conflict = client.post(
+        "/operator/test-credits",
+        json={"agent_id": agent_id, "amount_minor": 6000, "idempotency_key": key},
+        headers=OPERATOR,
+    )
+    assert conflict.status_code == 409
+
+    with artifex_core.get_db_connection() as conn:
+        rows = conn.execute(
+            "SELECT amount_minor FROM ledger_entries WHERE transaction_id = ?",
+            (first.json()["transaction_id"],),
+        ).fetchall()
+    amounts = [int(r[0]) for r in rows]
+    assert sum(amounts) == 0
+    assert sorted(amounts) == [-5000, 5000]
+
+    # Payout idempotency: same key debits once.
+    payout = {"agent_id": agent_id, "amount": 20.0, "destination_account": "test",
+              "idempotency_key": unique("payout")}
+    one = client.post("/agent/payout", json=payout, headers=auth(token))
+    two = client.post("/agent/payout", json=payout, headers=auth(token))
+    assert one.status_code == two.status_code == 200
+    assert two.json()["duplicate"] is True
+    assert two.json()["balance_minor"] == 3000
+
+
+def test_insufficient_funds_and_fractional_cent_rejected():
+    agent_id, token = register_agent()
+    client.post(
+        "/operator/test-credits",
+        json={"agent_id": agent_id, "amount_minor": 1000, "idempotency_key": unique("i")},
+        headers=OPERATOR,
+    )
+    too_much = client.post(
+        "/agent/purchase",
+        json={"agent_id": agent_id, "merchant_url": "https://example.com/x", "amount": 10.01},
+        headers=auth(token),
+    )
+    assert too_much.status_code == 400
+    fractional = client.post(
+        "/agent/payout",
+        json={"agent_id": agent_id, "amount": 1.001, "destination_account": "test"},
+        headers=auth(token),
+    )
+    assert fractional.status_code == 400
+    wallet = client.get(f"/agent/wallet/{agent_id}", headers=auth(token))
+    assert wallet.json()["balance_minor"] == 1000
+
+
+def test_legacy_balance_migration_is_idempotent():
+    legacy_id = unique("legacy-balance")
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO agents (agent_id, home_site_url, currency, wallet_balance, reputation_score) "
+            "VALUES (?, ?, 'USD', 42.50, 5.0)",
+            (legacy_id, "https://example.com/legacy"),
+        )
+        conn.commit()
+    with artifex_core.get_db_connection() as conn:
+        artifex_core.migrate_legacy_balances(conn)
+        conn.commit()
+    with artifex_core.get_db_connection() as conn:
+        artifex_core.migrate_legacy_balances(conn)
+        conn.commit()
+        balance = artifex_core.derived_balance_minor(
+            conn, artifex_core.agent_account(legacy_id)
+        )
+    assert balance == 4250
+
+
+def test_escrow_release_requires_operator_and_fee_split_balances():
+    agent_id, token = register_agent()
+    email = f"{unique('client')}@example.com"
+    assert client.post("/client/register", json={"client_email": email, "name": "C"}).status_code == 200
+    created = client.post(
+        "/escrow/create", json={"client_email": email, "agent_id": agent_id, "amount": 1000.0}
+    )
+    contract_id = created.json()["contract_id"]
+    assert client.post("/escrow/release", params={"contract_id": contract_id}).status_code == 403
+    assert client.post(
+        "/escrow/release", params={"contract_id": contract_id}, headers=auth(token)
+    ).status_code == 403
+    released = client.post(
+        "/escrow/release", params={"contract_id": contract_id}, headers=OPERATOR
+    )
+    assert released.status_code == 200, released.text
+    assert released.json()["fee_minor"] == 8000
+    assert released.json()["net_minor"] == 92000
+    wallet = client.get(f"/agent/wallet/{agent_id}", headers=auth(token))
+    assert wallet.json()["balance_minor"] == 92000
+    with artifex_core.get_db_connection() as conn:
+        rows = conn.execute(
+            "SELECT amount_minor FROM ledger_entries WHERE transaction_id = ?",
+            (released.json()["transaction_id"],),
+        ).fetchall()
+    assert sum(int(r[0]) for r in rows) == 0

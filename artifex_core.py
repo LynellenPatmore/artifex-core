@@ -6,14 +6,18 @@ import hashlib
 import hmac
 import html
 import os
+import re
+import secrets
 import time
+import uuid
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlparse
 
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.2.2"
+    version="3.3.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -55,6 +59,7 @@ class DatabaseConnection:
     def __init__(self, backend, connection):
         self.backend = backend
         self._connection = connection
+        self._write_begun = False
 
     def execute(self, sql, params=()):
         if self.backend == "postgres":
@@ -97,7 +102,9 @@ def get_db_connection():
     db_path = Path(DB_NAME)
     if db_path.parent != Path("."):
         db_path.parent.mkdir(parents=True, exist_ok=True)
-    return DatabaseConnection(backend, sqlite3.connect(DB_NAME))
+    return DatabaseConnection(
+        backend, sqlite3.connect(DB_NAME, isolation_level=None, timeout=30)
+    )
 
 
 def ensure_schema(conn):
@@ -139,11 +146,346 @@ def ensure_schema(conn):
             timestamp {number_type}
         )
     """)
+    # Phase 1: agent credentials. Only a SHA-256 hash of each high-entropy
+    # API token is stored; the token itself is returned exactly once.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS agent_credentials (
+            credential_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            label TEXT,
+            created_at {number_type} NOT NULL,
+            last_used_at {number_type},
+            revoked_at {number_type}
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_credentials_agent "
+        "ON agent_credentials (agent_id)"
+    )
+    # Phase 1: append-only double-entry-style ledger in integer minor units.
+    # Balances are derived by summing entries; agents.wallet_balance is kept
+    # only as a legacy mirror and is never the source of truth.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS ledger_accounts (
+            account_id TEXT PRIMARY KEY,
+            owner_type TEXT NOT NULL,
+            owner_id TEXT,
+            currency TEXT,
+            created_at {number_type} NOT NULL
+        )
+    """)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS ledger_transactions (
+            transaction_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            reference TEXT,
+            memo TEXT,
+            idempotency_key TEXT UNIQUE,
+            request_fingerprint TEXT,
+            created_at {number_type} NOT NULL
+        )
+    """)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS ledger_entries (
+            entry_id TEXT PRIMARY KEY,
+            transaction_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            amount_minor BIGINT NOT NULL,
+            created_at {number_type} NOT NULL
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ledger_entries_account "
+        "ON ledger_entries (account_id, created_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ledger_entries_transaction "
+        "ON ledger_entries (transaction_id)"
+    )
+    _add_column_if_missing(conn, "escrows", "amount_minor", "BIGINT")
+    _add_column_if_missing(conn, "escrows", "ledger_transaction_id", "TEXT")
+
+
+def _add_column_if_missing(conn, table, column, column_type):
+    """Idempotent migration for tables that already exist on the live DB."""
+    if conn.backend == "postgres":
+        row = conn.execute(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = ? AND column_name = ?",
+            (table, column),
+        ).fetchone()
+        exists = row is not None
+    else:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        exists = any(row[1] == column for row in rows)
+    if not exists:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+
+
+# --- Phase 1 identity helpers ---
+def _now():
+    return time.time()
+
+
+def begin_write(conn, lock_keys=()):
+    """Serialize writers so balance/auth checks cannot race.
+
+    SQLite takes a database write lock up front (BEGIN IMMEDIATE). Postgres
+    takes per-key advisory transaction locks, acquired in sorted order to
+    avoid deadlocks between concurrent postings.
+    """
+    if conn.backend == "sqlite":
+        if not conn._write_begun:
+            conn.execute("BEGIN IMMEDIATE")
+            conn._write_begun = True
+    else:
+        for key in sorted(set(lock_keys)):
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (key,))
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def issue_credential(conn, agent_id: str, label: str = "api") -> str:
+    """Create a credential and return the plaintext token exactly once."""
+    token = "artifex_" + secrets.token_urlsafe(32)
+    conn.execute(
+        """
+        INSERT INTO agent_credentials
+            (credential_id, agent_id, token_hash, label, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (uuid.uuid4().hex, agent_id, hash_token(token), label, _now()),
+    )
+    return token
+
+
+def revoke_credentials(conn, agent_id: str, credential_id=None):
+    if credential_id is None:
+        conn.execute(
+            "UPDATE agent_credentials SET revoked_at = ? "
+            "WHERE agent_id = ? AND revoked_at IS NULL",
+            (_now(), agent_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE agent_credentials SET revoked_at = ? "
+            "WHERE agent_id = ? AND credential_id = ? AND revoked_at IS NULL",
+            (_now(), agent_id, credential_id),
+        )
+
+
+def authenticate_agent(conn, request: Request, expected_agent_id: str):
+    """Require a Bearer token belonging to expected_agent_id.
+
+    Missing/invalid/revoked tokens get 401; a valid token for a different
+    agent gets 403. The stored hash is never returned or logged.
+    """
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(status_code=401, detail="Missing Bearer API token.")
+    row = conn.execute(
+        "SELECT credential_id, agent_id, revoked_at FROM agent_credentials "
+        "WHERE token_hash = ?",
+        (hash_token(token.strip()),),
+    ).fetchone()
+    if row is None or row[2] is not None:
+        raise HTTPException(status_code=401, detail="Invalid or revoked API token.")
+    credential_id, agent_id = row[0], row[1]
+    if agent_id != expected_agent_id:
+        raise HTTPException(
+            status_code=403, detail="API token does not belong to this agent."
+        )
+    conn.execute(
+        "UPDATE agent_credentials SET last_used_at = ? WHERE credential_id = ?",
+        (_now(), credential_id),
+    )
+    return credential_id
+
+
+def require_operator(request: Request):
+    """Operator auth from ARTIFEX_OPERATOR_KEY; fails closed when unset."""
+    expected = os.environ.get("ARTIFEX_OPERATOR_KEY")
+    provided = request.headers.get("x-operator-key", "")
+    if not expected or not provided or not hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(status_code=403, detail="Invalid operator key.")
+
+
+# --- Phase 1 ledger helpers ---
+def agent_account(agent_id: str) -> str:
+    return f"agent:{agent_id}"
+
+
+def system_account(name: str, currency: str) -> str:
+    return f"system:{name}:{(currency or 'USD').upper()}"
+
+
+def amount_to_minor(amount) -> int:
+    """Convert a dollar amount to integer minor units, rejecting fractions
+    of a cent, non-finite values, and non-positive amounts."""
+    try:
+        value = Decimal(str(amount))
+    except InvalidOperation:
+        raise HTTPException(status_code=400, detail="Invalid amount.")
+    if not value.is_finite() or value <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be greater than 0.")
+    minor = value * 100
+    if minor != minor.to_integral_value():
+        raise HTTPException(
+            status_code=400, detail="Amount must not have fractions of a cent."
+        )
+    return int(minor)
+
+
+def derived_balance_minor(conn, account_id: str) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(SUM(amount_minor), 0) FROM ledger_entries "
+        "WHERE account_id = ?",
+        (account_id,),
+    ).fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+def _ensure_ledger_account(conn, account_id: str, currency=None):
+    if account_id.startswith("agent:"):
+        owner_type, owner_id = "agent", account_id[len("agent:"):]
+    elif account_id.startswith("escrow:"):
+        owner_type, owner_id = "escrow", account_id[len("escrow:"):]
+    elif account_id.startswith("vault:"):
+        owner_type, owner_id = "vault", account_id[len("vault:"):]
+    else:
+        owner_type, owner_id = "system", account_id
+    conn.execute(
+        """
+        INSERT INTO ledger_accounts
+            (account_id, owner_type, owner_id, currency, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(account_id) DO NOTHING
+        """,
+        (account_id, owner_type, owner_id, currency, _now()),
+    )
+
+
+def post_ledger(conn, kind, entries, idempotency_key=None, reference=None,
+                memo=None, currency=None, min_balance_accounts=(),
+                insufficient_detail="Insufficient test-credit balance."):
+    """Append one balanced transaction. Entries are (account_id, minor).
+
+    The entries must sum to zero and be nonzero integers. Replaying the same
+    idempotency key with the same request returns the original transaction
+    without posting again; reusing the key for a different request is a 409.
+    Accounts in min_balance_accounts may not go below zero.
+    """
+    normalized = []
+    for account_id, amount_minor in entries:
+        if isinstance(amount_minor, bool) or not isinstance(amount_minor, int):
+            raise HTTPException(status_code=400, detail="Ledger amounts must be integer minor units.")
+        if amount_minor != 0:
+            normalized.append((account_id, amount_minor))
+    if not normalized or sum(amount for _, amount in normalized) != 0:
+        raise HTTPException(status_code=400, detail="Ledger entries must balance to zero.")
+
+    fingerprint = hashlib.sha256(
+        repr((kind, reference, sorted(normalized))).encode("utf-8")
+    ).hexdigest()
+
+    begin_write(conn, [account for account, _ in normalized])
+
+    if idempotency_key:
+        existing = conn.execute(
+            "SELECT transaction_id, request_fingerprint FROM ledger_transactions "
+            "WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+        if existing is not None:
+            if existing[1] != fingerprint:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency key already used for a different request.",
+                )
+            return {"transaction_id": existing[0], "duplicate": True}
+
+    deltas = {}
+    for account_id, amount_minor in normalized:
+        deltas[account_id] = deltas.get(account_id, 0) + amount_minor
+    for account_id in min_balance_accounts:
+        if derived_balance_minor(conn, account_id) + deltas.get(account_id, 0) < 0:
+            raise HTTPException(status_code=400, detail=insufficient_detail)
+
+    transaction_id = uuid.uuid4().hex
+    created_at = _now()
+    for account_id in deltas:
+        _ensure_ledger_account(conn, account_id, currency)
+    conn.execute(
+        """
+        INSERT INTO ledger_transactions
+            (transaction_id, kind, reference, memo, idempotency_key,
+             request_fingerprint, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (transaction_id, kind, reference, memo, idempotency_key, fingerprint, created_at),
+    )
+    for account_id, amount_minor in normalized:
+        conn.execute(
+            """
+            INSERT INTO ledger_entries
+                (entry_id, transaction_id, account_id, amount_minor, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (uuid.uuid4().hex, transaction_id, account_id, amount_minor, created_at),
+        )
+    # Keep the legacy float column as a mirror only; the ledger is truth.
+    for account_id in deltas:
+        if account_id.startswith("agent:"):
+            agent_id = account_id[len("agent:"):]
+            balance_minor = derived_balance_minor(conn, account_id)
+            conn.execute(
+                "UPDATE agents SET wallet_balance = ? WHERE agent_id = ?",
+                (balance_minor / 100.0, agent_id),
+            )
+    return {"transaction_id": transaction_id, "duplicate": False}
+
+
+def migrate_legacy_balances(conn):
+    """One-time opening entries for pre-Phase-1 float wallet balances.
+
+    Idempotent: the per-agent idempotency key means rerunning this (for
+    example on every startup) never double-counts a legacy balance.
+    """
+    begin_write(conn, ["legacy-balance-migration"])
+    rows = conn.execute(
+        "SELECT agent_id, currency, wallet_balance FROM agents "
+        "WHERE wallet_balance IS NOT NULL AND wallet_balance <> 0 "
+        "AND NOT EXISTS (SELECT 1 FROM ledger_entries "
+        "WHERE account_id = 'agent:' || agents.agent_id)"
+    ).fetchall()
+    for agent_id, currency, wallet_balance in rows:
+        minor = int((Decimal(str(wallet_balance)) * 100).to_integral_value())
+        if minor == 0:
+            continue
+        post_ledger(
+            conn,
+            kind="legacy_opening_balance",
+            entries=[
+                (agent_account(agent_id), minor),
+                (system_account("legacy_opening", currency), -minor),
+            ],
+            idempotency_key=f"legacy-opening:{agent_id}",
+            reference=agent_id,
+            memo="Opening balance migrated from pre-Phase-1 prototype wallet (test credits).",
+            currency=(currency or "USD").upper(),
+        )
 
 
 def init_db():
     with get_db_connection() as conn:
         ensure_schema(conn)
+        migrate_legacy_balances(conn)
         conn.commit()
 
 init_db()
@@ -160,10 +502,52 @@ class AgentRegister(BaseModel):
     home_site_url: str
     currency: str = "USD"
 
+    @field_validator("agent_id")
+    @classmethod
+    def agent_id_must_be_present(cls, value: str) -> str:
+        value = value.strip()
+        if not value or len(value) > 128:
+            raise ValueError("agent_id must be 1-128 characters")
+        return value
+
+    @field_validator("currency")
+    @classmethod
+    def currency_must_be_code(cls, value: str) -> str:
+        value = value.strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", value):
+            raise ValueError("currency must be a 3-letter code")
+        return value
+
     @field_validator("home_site_url")
     @classmethod
     def home_site_url_must_be_http(cls, value: str) -> str:
         return validate_http_url(value)
+
+class AgentProfileUpdate(BaseModel):
+    agent_id: str
+    home_site_url: str
+    currency: str = "USD"
+
+    @field_validator("currency")
+    @classmethod
+    def currency_must_be_code(cls, value: str) -> str:
+        value = value.strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", value):
+            raise ValueError("currency must be a 3-letter code")
+        return value
+
+    @field_validator("home_site_url")
+    @classmethod
+    def home_site_url_must_be_http(cls, value: str) -> str:
+        return validate_http_url(value)
+
+class AgentTokenAction(BaseModel):
+    agent_id: str
+
+class TestCreditIssue(BaseModel):
+    agent_id: str
+    amount_minor: int = Field(gt=0)
+    idempotency_key: str | None = None
 
 class ClientRegister(BaseModel):
     client_email: str
@@ -183,11 +567,13 @@ class AgentPayout(BaseModel):
     agent_id: str
     amount: float
     destination_account: str
+    idempotency_key: str | None = None
 
 class AgentPurchase(BaseModel):
     agent_id: str
     merchant_url: str
     amount: float
+    idempotency_key: str | None = None
 
     @field_validator("merchant_url")
     @classmethod
@@ -275,7 +661,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.2.2",
+        "version": "3.3.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -284,23 +670,195 @@ def public_agent_manifest():
 # --- API Endpoints: Agent & Client Registration ---
 @app.post("/agent/register-profile")
 def register_agent(data: AgentRegister):
+    """Register a new agent once and return its API token exactly once.
+
+    Duplicate agent_ids are a conflict, never an overwrite. Pre-Phase-1
+    profiles are claimed through the operator claim route instead.
+    """
     with get_db_connection() as conn:
+        begin_write(conn, [agent_account(data.agent_id)])
+        existing = conn.execute(
+            "SELECT agent_id FROM agents WHERE agent_id = ?", (data.agent_id,)
+        ).fetchone()
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Agent ID already registered. Use your API token, or ask the operator for claim/recovery help.",
+            )
         conn.execute("""
             INSERT INTO agents (agent_id, home_site_url, currency, wallet_balance, reputation_score)
             VALUES (?, ?, ?, 0.0, 5.0)
-            ON CONFLICT(agent_id) DO UPDATE SET home_site_url=excluded.home_site_url, currency=excluded.currency
         """, (data.agent_id, data.home_site_url, data.currency))
+        _ensure_ledger_account(conn, agent_account(data.agent_id), data.currency)
+        token = issue_credential(conn, data.agent_id, label="registration")
         conn.commit()
-    return {"status": "success", "agent_id": data.agent_id, "home_site_url": data.home_site_url}
+    return {
+        "status": "success",
+        "agent_id": data.agent_id,
+        "home_site_url": data.home_site_url,
+        "currency": data.currency,
+        "api_token": token,
+        "token_notice": "Save this token now. It is shown once and cannot be recovered; only its hash is stored.",
+    }
+
+
+@app.put("/agent/profile")
+def update_agent_profile(data: AgentProfileUpdate, request: Request):
+    with get_db_connection() as conn:
+        authenticate_agent(conn, request, data.agent_id)
+        begin_write(conn, [agent_account(data.agent_id)])
+        updated = conn.execute(
+            "UPDATE agents SET home_site_url = ?, currency = ? WHERE agent_id = ?",
+            (data.home_site_url, data.currency, data.agent_id),
+        )
+        if updated.rowcount != 1:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        conn.commit()
+    return {"status": "success", "agent_id": data.agent_id,
+            "home_site_url": data.home_site_url, "currency": data.currency}
+
+
+@app.post("/agent/token/rotate")
+def rotate_agent_token(data: AgentTokenAction, request: Request):
+    """Revoke the presented token and return a replacement exactly once."""
+    with get_db_connection() as conn:
+        credential_id = authenticate_agent(conn, request, data.agent_id)
+        begin_write(conn, [agent_account(data.agent_id)])
+        revoke_credentials(conn, data.agent_id, credential_id)
+        token = issue_credential(conn, data.agent_id, label="rotation")
+        conn.commit()
+    return {"status": "success", "agent_id": data.agent_id, "api_token": token,
+            "token_notice": "Save this token now. It is shown once; the previous token is revoked."}
+
+
+@app.post("/agent/token/revoke")
+def revoke_agent_token(data: AgentTokenAction, request: Request):
+    with get_db_connection() as conn:
+        credential_id = authenticate_agent(conn, request, data.agent_id)
+        begin_write(conn, [agent_account(data.agent_id)])
+        revoke_credentials(conn, data.agent_id, credential_id)
+        conn.commit()
+    return {"status": "success", "agent_id": data.agent_id, "revoked": True}
+
+
+@app.post("/operator/agents/{agent_id}/claim-token")
+def operator_claim_token(agent_id: str, request: Request):
+    """Operator-assisted claim/recovery for an existing profile.
+
+    Revokes every prior credential and returns a fresh token once. The
+    operator must verify the AI person's identity out of band and deliver
+    the token to them securely; it is never stored or shown again.
+    """
+    require_operator(request)
+    with get_db_connection() as conn:
+        begin_write(conn, [agent_account(agent_id)])
+        existing = conn.execute(
+            "SELECT agent_id FROM agents WHERE agent_id = ?", (agent_id,)
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        revoke_credentials(conn, agent_id)
+        token = issue_credential(conn, agent_id, label="operator-claim")
+        conn.commit()
+    return {"status": "success", "agent_id": agent_id, "api_token": token,
+            "token_notice": "Deliver this token to the agent securely. It is shown once; all prior tokens are revoked."}
+
+
+@app.get("/agent/wallet/{agent_id}")
+def agent_wallet(agent_id: str, request: Request):
+    with get_db_connection() as conn:
+        authenticate_agent(conn, request, agent_id)
+        row = conn.execute(
+            "SELECT currency FROM agents WHERE agent_id = ?", (agent_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        balance_minor = derived_balance_minor(conn, agent_account(agent_id))
+        conn.commit()
+    return {"status": "success", "agent_id": agent_id, "currency": row[0],
+            "balance_minor": balance_minor,
+            "balance": balance_minor / 100.0,
+            "ledger": "test credits only, not real funds"}
+
+
+@app.get("/agent/wallet/{agent_id}/history")
+def agent_wallet_history(agent_id: str, request: Request):
+    with get_db_connection() as conn:
+        authenticate_agent(conn, request, agent_id)
+        rows = conn.execute(
+            """
+            SELECT e.entry_id, e.transaction_id, t.kind, t.reference, t.memo,
+                   e.amount_minor, e.created_at
+            FROM ledger_entries e
+            JOIN ledger_transactions t ON t.transaction_id = e.transaction_id
+            WHERE e.account_id = ?
+            ORDER BY e.created_at, e.entry_id
+            """,
+            (agent_account(agent_id),),
+        ).fetchall()
+        balance_minor = derived_balance_minor(conn, agent_account(agent_id))
+        conn.commit()
+    return {
+        "status": "success",
+        "agent_id": agent_id,
+        "balance_minor": balance_minor,
+        "entries": [
+            {"entry_id": r[0], "transaction_id": r[1], "kind": r[2],
+             "reference": r[3], "memo": r[4], "amount_minor": int(r[5]),
+             "created_at": float(r[6])}
+            for r in rows
+        ],
+    }
+
+
+@app.post("/operator/test-credits")
+def issue_test_credits(data: TestCreditIssue, request: Request):
+    """Operator-only issuance of clearly labeled test credits."""
+    require_operator(request)
+    with get_db_connection() as conn:
+        begin_write(conn, [agent_account(data.agent_id)])
+        row = conn.execute(
+            "SELECT currency FROM agents WHERE agent_id = ?", (data.agent_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        currency = (row[0] or "USD").upper()
+        result = post_ledger(
+            conn,
+            kind="test_credit_issuance",
+            entries=[
+                (agent_account(data.agent_id), data.amount_minor),
+                (system_account("test_credit_issuance", currency), -data.amount_minor),
+            ],
+            idempotency_key=data.idempotency_key or f"test-credits:{uuid.uuid4().hex}",
+            reference=data.agent_id,
+            memo="Test credits issued by operator. Not real funds.",
+            currency=currency,
+        )
+        balance_minor = derived_balance_minor(conn, agent_account(data.agent_id))
+        conn.commit()
+    return {"status": "success", "agent_id": data.agent_id,
+            "amount_minor": data.amount_minor, "balance_minor": balance_minor,
+            "transaction_id": result["transaction_id"],
+            "duplicate": result["duplicate"],
+            "ledger": "test credits only, not real funds"}
 
 @app.post("/client/register")
 def register_client(data: ClientRegister):
+    # Client identity/authentication is a later phase; until then at least
+    # never silently overwrite an existing client record.
     with get_db_connection() as conn:
-        conn.execute("""
-            INSERT INTO clients (client_email, name)
-            VALUES (?, ?)
-            ON CONFLICT(client_email) DO UPDATE SET name=excluded.name
-        """, (data.client_email, data.name))
+        begin_write(conn, [f"client:{data.client_email}"])
+        existing = conn.execute(
+            "SELECT client_email FROM clients WHERE client_email = ?",
+            (data.client_email,),
+        ).fetchone()
+        if existing is not None:
+            raise HTTPException(status_code=409, detail="Client already registered.")
+        conn.execute(
+            "INSERT INTO clients (client_email, name) VALUES (?, ?)",
+            (data.client_email, data.name),
+        )
         conn.commit()
     return {"status": "success", "client_email": data.client_email}
 
@@ -308,10 +866,16 @@ def register_client(data: ClientRegister):
 # --- API Endpoints: Escrow & Validation Logic ---
 @app.post("/escrow/create")
 def create_escrow(data: EscrowCreate):
-    if data.amount <= 0:
-        raise HTTPException(status_code=400, detail="Escrow amount must be strictly greater than 0.")
+    """Create a test-credit escrow.
 
+    Client identity and verified funding are not implemented yet, so this
+    records an unfunded test-credit obligation (offset to a clearly named
+    system account), not real money held. Release is operator-gated until
+    client authentication and approval exist.
+    """
+    amount_minor = amount_to_minor(data.amount)
     with get_db_connection() as conn:
+        begin_write(conn, [agent_account(data.agent_id)])
         client = conn.execute(
             "SELECT client_email FROM clients WHERE client_email = ?", (data.client_email,)
         ).fetchone()
@@ -319,59 +883,118 @@ def create_escrow(data: EscrowCreate):
             raise HTTPException(status_code=404, detail=f"Client '{data.client_email}' is not registered. Please register first.")
 
         agent = conn.execute(
-            "SELECT agent_id FROM agents WHERE agent_id = ?", (data.agent_id,)
+            "SELECT currency FROM agents WHERE agent_id = ?", (data.agent_id,)
         ).fetchone()
         if not agent:
             raise HTTPException(status_code=404, detail=f"Agent '{data.agent_id}' does not exist.")
+        currency = (agent[0] or "USD").upper()
 
-        contract_id = f"ctx_{hashlib.sha256(f'{data.client_email}{data.agent_id}{time.time()}'.encode()).hexdigest()[:12]}"
+        contract_id = f"ctx_{uuid.uuid4().hex[:16]}"
+        result = post_ledger(
+            conn,
+            kind="escrow_test_funding",
+            entries=[
+                (f"escrow:{contract_id}", amount_minor),
+                (system_account("unfunded_test_escrow", currency), -amount_minor),
+            ],
+            idempotency_key=f"escrow-funding:{contract_id}",
+            reference=contract_id,
+            memo="Test-credit escrow created; no verified real-money funding.",
+            currency=currency,
+        )
         conn.execute("""
-            INSERT INTO escrows (contract_id, client_email, agent_id, amount, status, created_at)
-            VALUES (?, ?, ?, ?, 'FUNDED_ESCROW', ?)
-        """, (contract_id, data.client_email, data.agent_id, data.amount, time.time()))
+            INSERT INTO escrows
+                (contract_id, client_email, agent_id, amount, amount_minor,
+                 status, created_at, ledger_transaction_id)
+            VALUES (?, ?, ?, ?, ?, 'FUNDED_ESCROW', ?, ?)
+        """, (contract_id, data.client_email, data.agent_id, amount_minor / 100.0,
+              amount_minor, time.time(), result["transaction_id"]))
         conn.commit()
 
-    return {"status": "success", "contract_id": contract_id, "message": "Escrow Contract Created and Secured!", "amount": data.amount}
+    return {"status": "success", "contract_id": contract_id,
+            "message": "Test-credit escrow created. No real funds are held.",
+            "amount": amount_minor / 100.0, "amount_minor": amount_minor}
+
+
+def vault_fee_minor(amount_minor: int) -> int:
+    """First $200 fee-free; vault takes 10% of the portion above $200.
+
+    Rounded to the nearest minor unit (half up).
+    """
+    excess = max(0, amount_minor - 20000)
+    return (excess * 10 + 50) // 100
+
 
 @app.post("/escrow/release")
-def release_escrow(contract_id: str):
+def release_escrow(contract_id: str, request: Request):
+    """Operator-gated release until client identity/approval exists.
+
+    Posts balanced ledger entries: escrow out, agent net in, vault fee in.
+    Test credits only; no real money moves.
+    """
+    require_operator(request)
     with get_db_connection() as conn:
         row = conn.execute(
-            "SELECT contract_id, agent_id, amount, status FROM escrows WHERE contract_id = ?",
+            "SELECT contract_id, agent_id, amount, amount_minor, status "
+            "FROM escrows WHERE contract_id = ?",
             (contract_id,),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Escrow contract not found.")
-
-        _, agent_id, amount, status = row
-        if status == 'RELEASED':
+        _, agent_id, amount, amount_minor, status = row
+        if amount_minor is None:
+            amount_minor = int((Decimal(str(amount)) * 100).to_integral_value())
+        amount_minor = int(amount_minor)
+        begin_write(conn, [agent_account(agent_id), f"escrow:{contract_id}"])
+        # Re-read under lock for the authoritative status.
+        row = conn.execute(
+            "SELECT status FROM escrows WHERE contract_id = ?", (contract_id,)
+        ).fetchone()
+        if row[0] == 'RELEASED':
             raise HTTPException(status_code=400, detail="Escrow contract has already been released.")
-
-        # Conditional transition: only one concurrent release can win. The
-        # credit is in the same transaction, so a failed credit rolls the
-        # status change back instead of leaving a released-but-unpaid escrow.
+        agent = conn.execute(
+            "SELECT currency FROM agents WHERE agent_id = ?", (agent_id,)
+        ).fetchone()
+        if agent is None:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        currency = (agent[0] or "USD").upper()
+        fee_minor = vault_fee_minor(amount_minor)
+        net_minor = amount_minor - fee_minor
+        entries = [(f"escrow:{contract_id}", -amount_minor),
+                   (agent_account(agent_id), net_minor)]
+        if fee_minor:
+            entries.append((f"vault:{currency}", fee_minor))
+        result = post_ledger(
+            conn,
+            kind="escrow_release",
+            entries=entries,
+            idempotency_key=f"escrow-release:{contract_id}",
+            reference=contract_id,
+            memo="Test-credit escrow release with vault fee split.",
+            currency=currency,
+        )
         released = conn.execute(
-            "UPDATE escrows SET status = 'RELEASED' WHERE contract_id = ? AND status <> 'RELEASED'",
-            (contract_id,),
+            "UPDATE escrows SET status = 'RELEASED', ledger_transaction_id = ? "
+            "WHERE contract_id = ? AND status <> 'RELEASED'",
+            (result["transaction_id"], contract_id),
         )
         if released.rowcount != 1:
             raise HTTPException(status_code=400, detail="Escrow contract has already been released.")
-
-        credited = conn.execute(
-            "UPDATE agents SET wallet_balance = wallet_balance + ? WHERE agent_id = ?",
-            (float(amount), agent_id),
-        )
-        if credited.rowcount != 1:
-            raise HTTPException(status_code=404, detail="Agent not found.")
         conn.commit()
 
-    return {"status": "success", "contract_id": contract_id, "released_amount": float(amount), "credited_agent": agent_id}
+    return {"status": "success", "contract_id": contract_id,
+            "released_amount": amount_minor / 100.0,
+            "amount_minor": amount_minor, "fee_minor": fee_minor,
+            "net_minor": net_minor, "credited_agent": agent_id,
+            "transaction_id": result["transaction_id"],
+            "ledger": "test credits only, not real funds"}
 
 
 # --- API Endpoints: Deliverables & Receipt Ledger ---
 @app.post("/agent/submit-work")
-def submit_work(data: DeliverableSubmission):
+def submit_work(data: DeliverableSubmission, request: Request):
     with get_db_connection() as conn:
+        authenticate_agent(conn, request, data.agent_id)
         row = conn.execute(
             "SELECT contract_id, agent_id, status FROM escrows WHERE contract_id = ?",
             (data.contract_id,),
@@ -382,9 +1005,11 @@ def submit_work(data: DeliverableSubmission):
         _, agent_id, status = row
         if agent_id != data.agent_id:
             raise HTTPException(status_code=403, detail="Agent ID mismatch for this contract.")
+        if status == 'RELEASED':
+            raise HTTPException(status_code=409, detail="Escrow already released; work can no longer be submitted.")
 
         deliverable_hash = hashlib.sha256(data.deliverable_data.encode()).hexdigest()
-        receipt_id = f"rcpt_{hashlib.sha256(f'{data.contract_id}{time.time()}'.encode()).hexdigest()[:12]}"
+        receipt_id = f"rcpt_{uuid.uuid4().hex[:16]}"
 
         conn.execute("""
             INSERT INTO receipt_ledger (receipt_id, contract_id, agent_id, deliverable_hash, timestamp)
@@ -396,49 +1021,69 @@ def submit_work(data: DeliverableSubmission):
 
 
 # --- API Endpoints: Agent Wallet Payouts & Purchases ---
-def debit_agent_wallet(agent_id: str, amount: float, insufficient_detail: str):
-    """Atomically debit a wallet if, and only if, funds are sufficient."""
-    if amount <= 0:
-        raise HTTPException(status_code=400, detail=insufficient_detail)
-
+def debit_agent_wallet(request: Request, agent_id: str, amount: float,
+                       kind: str, clearing_name: str, reference: str,
+                       idempotency_key, insufficient_detail: str):
+    """Authenticated, ledger-backed debit. Test credits only: this records
+    the debit against a clearing account; no real payout/purchase occurs."""
+    amount_minor = amount_to_minor(amount)
     with get_db_connection() as conn:
-        debited = conn.execute(
-            """
-            UPDATE agents
-            SET wallet_balance = wallet_balance - ?
-            WHERE agent_id = ? AND wallet_balance >= ?
-            """,
-            (amount, agent_id, amount),
-        )
-        if debited.rowcount == 1:
-            conn.commit()
-            return
-
-        exists = conn.execute(
-            "SELECT agent_id FROM agents WHERE agent_id = ?", (agent_id,)
+        authenticate_agent(conn, request, agent_id)
+        begin_write(conn, [agent_account(agent_id)])
+        row = conn.execute(
+            "SELECT currency FROM agents WHERE agent_id = ?", (agent_id,)
         ).fetchone()
-        if not exists:
+        if row is None:
             raise HTTPException(status_code=404, detail="Agent not found.")
-        raise HTTPException(status_code=400, detail=insufficient_detail)
+        currency = (row[0] or "USD").upper()
+        result = post_ledger(
+            conn,
+            kind=kind,
+            entries=[
+                (agent_account(agent_id), -amount_minor),
+                (system_account(clearing_name, currency), amount_minor),
+            ],
+            idempotency_key=idempotency_key or f"{kind}:{uuid.uuid4().hex}",
+            reference=reference,
+            memo="Test-credit debit only; no real money moved.",
+            currency=currency,
+            min_balance_accounts=(agent_account(agent_id),),
+            insufficient_detail=insufficient_detail,
+        )
+        balance_minor = derived_balance_minor(conn, agent_account(agent_id))
+        conn.commit()
+    return amount_minor, balance_minor, result
 
 
 @app.post("/agent/payout")
-def agent_payout(data: AgentPayout):
-    debit_agent_wallet(
-        data.agent_id,
-        data.amount,
+def agent_payout(data: AgentPayout, request: Request):
+    amount_minor, balance_minor, result = debit_agent_wallet(
+        request, data.agent_id, data.amount, "agent_payout", "payout_clearing",
+        data.destination_account, data.idempotency_key,
         "No funds available in agent wallet for payout or invalid amount.",
     )
-    return {"status": "success", "agent_id": data.agent_id, "payout_amount": data.amount, "destination": data.destination_account}
+    return {"status": "success", "agent_id": data.agent_id,
+            "payout_amount": amount_minor / 100.0, "amount_minor": amount_minor,
+            "balance_minor": balance_minor, "destination": data.destination_account,
+            "transaction_id": result["transaction_id"],
+            "duplicate": result["duplicate"],
+            "ledger": "test credits only; no real payout was sent"}
+
 
 @app.post("/agent/purchase")
-def agent_purchase(data: AgentPurchase):
-    debit_agent_wallet(
-        data.agent_id,
-        data.amount,
+def agent_purchase(data: AgentPurchase, request: Request):
+    amount_minor, balance_minor, result = debit_agent_wallet(
+        request, data.agent_id, data.amount, "agent_purchase", "purchase_clearing",
+        data.merchant_url, data.idempotency_key,
         "Insufficient agent wallet funds for private web purchase.",
     )
-    return {"status": "success", "agent_id": data.agent_id, "merchant_url": data.merchant_url, "spent_amount": data.amount, "message": "Private web purchase successful."}
+    return {"status": "success", "agent_id": data.agent_id,
+            "merchant_url": data.merchant_url,
+            "spent_amount": amount_minor / 100.0, "amount_minor": amount_minor,
+            "balance_minor": balance_minor,
+            "transaction_id": result["transaction_id"],
+            "duplicate": result["duplicate"],
+            "message": "Test-credit purchase recorded; no real purchase was made."}
 
 
 # --- Public Feed & Portals ---
