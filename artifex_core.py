@@ -1,4 +1,4 @@
-from fastapi import Depends, FastAPI, HTTPException, Request, Form
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, Form
 from fastapi.security import APIKeyHeader, HTTPBearer
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from pydantic import BaseModel, Field, field_validator
@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.4.0"
+    version="3.4.1"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -317,9 +317,10 @@ client_bearer_token = HTTPBearer(
     scheme_name="ClientBearerToken",
     auto_error=False,
     description=(
-        "Human/client session token from POST /client/login. Send as "
-        "Authorization: Bearer <access_token>; in Swagger's Authorize "
-        "dialog, enter only the token."
+        "Human/client session token from POST /client/login. API clients "
+        "send Authorization: Bearer <access_token> (in Swagger's Authorize "
+        "dialog, enter only the token); the browser portal instead uses "
+        "the HttpOnly session cookie set by login."
     ),
 )
 operator_key = APIKeyHeader(
@@ -361,6 +362,9 @@ def authenticate_agent(conn, request: Request, expected_agent_id: str):
 
 # --- Phase 2 human/client identity helpers ---
 CLIENT_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+CLIENT_SESSION_COOKIE = "artifex_client_session"
+CLIENT_CSRF_HEADER = "x-artifex-request"
+CLIENT_CSRF_VALUE = "1"
 _PASSWORD_SCRYPT_N = 16384
 _PASSWORD_SCRYPT_R = 8
 _PASSWORD_SCRYPT_P = 1
@@ -449,17 +453,67 @@ def issue_client_session(conn, client_email: str):
     return token, expires_at
 
 
-def authenticate_client(conn, request: Request):
-    """Require a valid, unexpired human/client Bearer session token.
+def _request_is_https(request: Request) -> bool:
+    forwarded_proto = request.headers.get("x-forwarded-proto", "")
+    first_proto = forwarded_proto.split(",", 1)[0].strip().lower()
+    return request.url.scheme.lower() == "https" or first_proto == "https"
 
-    Agent tokens and the operator key are different credential types and do
-    not authenticate here. Returns the authenticated client's public profile
-    fields plus the internal session ID for logout/password-change handling.
+
+def set_client_session_cookie(response: Response, request: Request, token: str):
+    """Set the browser session cookie; JS cannot read it (HttpOnly)."""
+    response.set_cookie(
+        key=CLIENT_SESSION_COOKIE,
+        value=token,
+        max_age=CLIENT_SESSION_TTL_SECONDS,
+        path="/",
+        httponly=True,
+        secure=_request_is_https(request),
+        samesite="lax",
+    )
+
+
+def clear_client_session_cookie(response: Response, request: Request):
+    response.delete_cookie(
+        key=CLIENT_SESSION_COOKIE,
+        path="/",
+        httponly=True,
+        secure=_request_is_https(request),
+        samesite="lax",
+    )
+
+
+def authenticate_client(conn, request: Request):
+    """Require a valid, unexpired human/client session.
+
+    API clients present ``Authorization: Bearer <access_token>``; the
+    browser portal presents the HttpOnly session cookie set at login.
+    A present-but-invalid Authorization header never falls back to the
+    cookie. Cookie-authenticated mutating requests must also carry the
+    portal's custom CSRF header, which cross-site forms cannot set.
+    Agent tokens and the operator key do not authenticate here.
     """
-    header = request.headers.get("authorization", "")
-    scheme, _, token = header.partition(" ")
-    if scheme.lower() != "bearer" or not token.strip():
-        raise HTTPException(status_code=401, detail="Missing Bearer client token.")
+    header = request.headers.get("authorization")
+    if header is not None:
+        scheme, _, token = header.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise HTTPException(
+                status_code=401, detail="Missing Bearer client token."
+            )
+        token = token.strip()
+        auth_source = "bearer"
+    else:
+        token = request.cookies.get(CLIENT_SESSION_COOKIE, "").strip()
+        if not token:
+            raise HTTPException(
+                status_code=401, detail="Missing Bearer client token."
+            )
+        if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+            if request.headers.get(CLIENT_CSRF_HEADER) != CLIENT_CSRF_VALUE:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Missing CSRF header for cookie authentication.",
+                )
+        auth_source = "cookie"
     row = conn.execute(
         """
         SELECT s.session_id, s.client_email, s.expires_at, s.revoked_at, c.name
@@ -467,7 +521,7 @@ def authenticate_client(conn, request: Request):
         JOIN clients c ON lower(c.client_email) = lower(s.client_email)
         WHERE s.token_hash = ?
         """,
-        (hash_token(token.strip()),),
+        (hash_token(token),),
     ).fetchone()
     if row is None or row[3] is not None or float(row[2]) <= _now():
         raise HTTPException(
@@ -483,8 +537,8 @@ def authenticate_client(conn, request: Request):
         "client_email": normalize_client_email(client_email),
         "name": name,
         "expires_at": float(expires_at),
+        "auth_source": auth_source,
     }
-
 
 def require_operator(request: Request):
     """Operator auth from ARTIFEX_OPERATOR_KEY; fails closed when unset."""
@@ -917,7 +971,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.4.0",
+        "version": "3.4.1",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -1141,11 +1195,14 @@ def register_client(data: ClientRegister):
 
 
 @app.post("/client/login")
-def login_client(data: ClientLogin):
+def login_client(data: ClientLogin, request: Request, response: Response):
     """Log in and issue an expiring client session token exactly once.
 
-    Unknown email, wrong password, and passwordless legacy clients all get
-    the same generic failure. Only the session token hash is stored.
+    The token is returned for API clients and also set as an HttpOnly
+    SameSite=Lax cookie so the browser portal stays logged in across
+    page loads. Unknown email, wrong password, and passwordless legacy
+    clients all get the same generic failure. Only the token hash is
+    stored server-side.
     """
     with get_db_connection() as conn:
         begin_write(conn, [f"client:{data.client_email}"])
@@ -1164,6 +1221,7 @@ def login_client(data: ClientLogin):
         client_email = normalize_client_email(row[0])
         token, expires_at = issue_client_session(conn, client_email)
         conn.commit()
+    set_client_session_cookie(response, request, token)
     return {
         "status": "success",
         "access_token": token,
@@ -1178,9 +1236,9 @@ def login_client(data: ClientLogin):
 
 
 @app.post("/client/logout")
-def logout_client(request: Request,
+def logout_client(request: Request, response: Response,
                   authorization=Depends(client_bearer_token)):
-    """Revoke the presented client session token."""
+    """Revoke the presented client session and clear its cookie."""
     with get_db_connection() as conn:
         client = authenticate_client(conn, request)
         conn.execute(
@@ -1189,6 +1247,7 @@ def logout_client(request: Request,
             (_now(), client["session_id"]),
         )
         conn.commit()
+    clear_client_session_cookie(response, request)
     return {"status": "success", "client_email": client["client_email"]}
 
 
@@ -1620,13 +1679,22 @@ def client_portal():
             input, button { padding: 0.75rem; border-radius: 4px; border: 1px solid #333; background: #040404; color: #fff; }
             button { background: linear-gradient(135deg, #f5d487 0%, #b99654 100%); color: #040404; font-weight: bold; cursor: pointer; border: none; }
             a { color: #f5d487; display: inline-block; margin-bottom: 1rem; text-decoration: none; }
-            #result { margin-top: 1rem; padding: 1rem; background: #1a1a1a; border-radius: 4px; display: none; }
+            button:disabled { opacity: 0.6; cursor: wait; }
+            #result { margin-bottom: 1rem; padding: 1rem; background: #1a1a1a; border: 1px solid rgba(245,212,135,0.6); border-radius: 4px; display: none; }
+            #accountBar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; padding: 1rem; background: #1a1a1a; border: 1px solid rgba(185,150,84,0.5); border-radius: 4px; }
+            #accountStatus { font-weight: bold; color: #f5d487; }
+            #logoutButton { display: none; }
         </style>
     </head>
     <body>
         <a href="/">&larr; Back to Home</a>
         <h1>Client Portal</h1>
         <p>Human/client accounts use test credits only. No real funds are held.</p>
+        <div id="accountBar">
+            <span id="accountStatus">Checking login…</span>
+            <button type="button" id="logoutButton">Log out</button>
+        </div>
+        <div id="result" role="status" aria-live="polite" tabindex="-1"></div>
 
         <form id="registerForm">
             <h2>Create account</h2>
@@ -1636,7 +1704,7 @@ def client_portal():
             <input type="email" id="register_email" autocomplete="email" required>
             <label>Password (at least 12 characters):</label>
             <input type="password" id="register_password" autocomplete="new-password" minlength="12" required>
-            <button type="submit">Register</button>
+            <button type="submit" id="registerButton">Register</button>
         </form>
 
         <form id="loginForm">
@@ -1645,8 +1713,7 @@ def client_portal():
             <input type="email" id="login_email" autocomplete="email" required>
             <label>Password:</label>
             <input type="password" id="login_password" autocomplete="current-password" required>
-            <button type="submit">Log in</button>
-            <button type="button" id="logoutButton">Log out</button>
+            <button type="submit" id="loginButton">Log in</button>
         </form>
 
         <form id="escrowForm">
@@ -1655,62 +1722,145 @@ def client_portal():
             <input type="text" id="agent_id" placeholder="agent-node-01" required>
             <label>Escrow Amount ($):</label>
             <input type="number" step="0.01" min="0.01" id="amount" placeholder="100.00" required>
-            <button type="submit">Create Test-Credit Escrow</button>
+            <button type="submit" id="escrowButton">Create Test-Credit Escrow</button>
         </form>
-        <div id="result"></div>
 
         <script>
-            // Keep the session token in memory only for this page view.
-            let clientToken = null;
+            // The session lives in an HttpOnly cookie set by the server;
+            // page JavaScript never sees or stores the token.
             const resDiv = document.getElementById('result');
+            function setAccount(profile) {
+                const status = document.getElementById('accountStatus');
+                const loggedIn = Boolean(profile);
+                if (loggedIn) {
+                    status.textContent = 'Logged in as ' + profile.name +
+                        ' (' + profile.client_email + ')';
+                } else {
+                    status.textContent = 'Not logged in';
+                }
+                document.getElementById('logoutButton').style.display =
+                    loggedIn ? 'block' : 'none';
+                document.getElementById('registerForm').style.display =
+                    loggedIn ? 'none' : 'flex';
+                document.getElementById('loginForm').style.display =
+                    loggedIn ? 'none' : 'flex';
+                document.getElementById('escrowForm').style.display =
+                    loggedIn ? 'flex' : 'none';
+            }
+            async function refreshAccount() {
+                try {
+                    const response = await fetch('/client/profile', {
+                        credentials: 'same-origin',
+                        headers: { 'X-Artifex-Request': '1' }
+                    });
+                    if (response.ok) {
+                        setAccount(await response.json());
+                    } else {
+                        setAccount(null);
+                    }
+                } catch (err) {
+                    document.getElementById('accountStatus').textContent =
+                        'Could not check login status.';
+                }
+            }
             function show(message) {
                 resDiv.style.display = 'block';
                 resDiv.textContent = message;
+                resDiv.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                resDiv.focus({ preventScroll: true });
+            }
+            function setPending(button, pendingText) {
+                const originalText = button.textContent;
+                button.disabled = true;
+                button.textContent = pendingText;
+                return function() {
+                    button.disabled = false;
+                    button.textContent = originalText;
+                };
             }
             async function postJson(path, data, authenticated) {
                 const headers = { 'Content-Type': 'application/json' };
                 if (authenticated) {
-                    if (!clientToken) throw new Error('Log in first.');
-                    headers['Authorization'] = 'Bearer ' + clientToken;
+                    // Cookie auth + custom header = CSRF guard on the server.
+                    headers['X-Artifex-Request'] = '1';
                 }
-                const response = await fetch(path, {
-                    method: 'POST', headers: headers, body: JSON.stringify(data)
-                });
-                const json = await response.json();
-                if (!response.ok) throw new Error(json.detail || 'Request failed.');
+                let response;
+                try {
+                    response = await fetch(path, {
+                        method: 'POST', headers: headers,
+                        credentials: 'same-origin',
+                        body: JSON.stringify(data)
+                    });
+                } catch (err) {
+                    throw new Error('Could not reach Artifex. Check your connection and try again.');
+                }
+                const text = await response.text();
+                let json = {};
+                if (text) {
+                    try { json = JSON.parse(text); } catch (err) { json = {}; }
+                }
+                if (!response.ok) {
+                    if (authenticated && response.status === 401) setAccount(null);
+                    let detail = json.detail;
+                    if (Array.isArray(detail)) {
+                        detail = detail.map(function(item) { return item.msg || 'Invalid input.'; }).join(' ');
+                    }
+                    throw new Error(detail || 'Request failed (HTTP ' + response.status + ').');
+                }
                 return json;
             }
             document.getElementById('registerForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
+                const restoreButton = setPending(document.getElementById('registerButton'), 'Creating account…');
+                const email = document.getElementById('register_email').value;
+                show('Creating account…');
                 try {
                     const json = await postJson('/client/register', {
                         name: document.getElementById('register_name').value,
-                        client_email: document.getElementById('register_email').value,
+                        client_email: email,
                         password: document.getElementById('register_password').value
                     }, false);
-                    show('Account created for ' + json.client_email + '. Log in to continue.');
-                } catch(err) { show('Error: ' + err.message); }
+                    document.getElementById('register_password').value = '';
+                    document.getElementById('login_email').value = json.client_email || email;
+                    show('Account created for ' + (json.client_email || email) + '. Next step: log in below.');
+                    document.getElementById('loginForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    document.getElementById('login_password').focus({ preventScroll: true });
+                } catch(err) {
+                    document.getElementById('register_password').value = '';
+                    show('Error: ' + err.message);
+                } finally { restoreButton(); }
             });
             document.getElementById('loginForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
+                const restoreButton = setPending(document.getElementById('loginButton'), 'Logging in…');
+                show('Logging in…');
                 try {
                     const json = await postJson('/client/login', {
                         client_email: document.getElementById('login_email').value,
                         password: document.getElementById('login_password').value
                     }, false);
-                    clientToken = json.access_token;
-                    show('Logged in as ' + json.client_email + '.');
-                } catch(err) { show('Error: ' + err.message); }
+                    document.getElementById('login_password').value = '';
+                    setAccount(json);
+                    show('Logged in as ' + json.name + ' (' + json.client_email + ').');
+                } catch(err) {
+                    document.getElementById('login_password').value = '';
+                    show('Error: ' + err.message);
+                } finally { restoreButton(); }
             });
             document.getElementById('logoutButton').addEventListener('click', async function() {
+                const restoreButton = setPending(document.getElementById('logoutButton'), 'Logging out…');
+                show('Logging out…');
                 try {
                     await postJson('/client/logout', {}, true);
-                    clientToken = null;
+                    setAccount(null);
                     show('Logged out.');
                 } catch(err) { show('Error: ' + err.message); }
+                finally { restoreButton(); }
             });
             document.getElementById('escrowForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
+                const restoreButton = setPending(document.getElementById('escrowButton'), 'Creating escrow…');
+                show('Creating escrow…');
                 try {
                     const json = await postJson('/escrow/create', {
                         agent_id: document.getElementById('agent_id').value,
@@ -1718,7 +1868,9 @@ def client_portal():
                     }, true);
                     show('Success! Contract ID: ' + json.contract_id + ' ' + json.message);
                 } catch(err) { show('Error: ' + err.message); }
+                finally { restoreButton(); }
             });
+            refreshAccount();
         </script>
     </body>
     </html>
