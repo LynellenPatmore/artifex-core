@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Request, Form
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Form
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from pydantic import BaseModel, Field, field_validator
 import sqlite3
@@ -275,6 +275,37 @@ def revoke_credentials(conn, agent_id: str, credential_id=None):
             "WHERE agent_id = ? AND credential_id = ? AND revoked_at IS NULL",
             (_now(), agent_id, credential_id),
         )
+
+
+def agent_authorization_header(
+    authorization: str | None = Header(
+        default=None,
+        alias="Authorization",
+        description="Agent API token as: Bearer <api_token>",
+    ),
+):
+    """Declare the agent Authorization header for OpenAPI/Swagger.
+
+    The value is intentionally not trusted here: authenticate_agent still
+    validates it against the stored token hash and preserves the existing
+    401/403 behavior when it is missing, invalid, revoked, or cross-agent.
+    """
+    return authorization
+
+
+def operator_key_header(
+    x_operator_key: str | None = Header(
+        default=None,
+        alias="X-Operator-Key",
+        description="Operator key (the ARTIFEX_OPERATOR_KEY value set on the host)",
+    ),
+):
+    """Declare the operator key header for OpenAPI/Swagger.
+
+    require_operator still performs the fail-closed constant-time check and
+    preserves the existing 403 behavior when the key is missing or wrong.
+    """
+    return x_operator_key
 
 
 def authenticate_agent(conn, request: Request, expected_agent_id: str):
@@ -703,7 +734,8 @@ def register_agent(data: AgentRegister):
 
 
 @app.put("/agent/profile")
-def update_agent_profile(data: AgentProfileUpdate, request: Request):
+def update_agent_profile(data: AgentProfileUpdate, request: Request,
+                         authorization=Depends(agent_authorization_header)):
     with get_db_connection() as conn:
         authenticate_agent(conn, request, data.agent_id)
         begin_write(conn, [agent_account(data.agent_id)])
@@ -719,7 +751,8 @@ def update_agent_profile(data: AgentProfileUpdate, request: Request):
 
 
 @app.post("/agent/token/rotate")
-def rotate_agent_token(data: AgentTokenAction, request: Request):
+def rotate_agent_token(data: AgentTokenAction, request: Request,
+                       authorization=Depends(agent_authorization_header)):
     """Revoke the presented token and return a replacement exactly once."""
     with get_db_connection() as conn:
         credential_id = authenticate_agent(conn, request, data.agent_id)
@@ -732,7 +765,8 @@ def rotate_agent_token(data: AgentTokenAction, request: Request):
 
 
 @app.post("/agent/token/revoke")
-def revoke_agent_token(data: AgentTokenAction, request: Request):
+def revoke_agent_token(data: AgentTokenAction, request: Request,
+                       authorization=Depends(agent_authorization_header)):
     with get_db_connection() as conn:
         credential_id = authenticate_agent(conn, request, data.agent_id)
         begin_write(conn, [agent_account(data.agent_id)])
@@ -742,7 +776,8 @@ def revoke_agent_token(data: AgentTokenAction, request: Request):
 
 
 @app.post("/operator/agents/{agent_id}/claim-token")
-def operator_claim_token(agent_id: str, request: Request):
+def operator_claim_token(agent_id: str, request: Request,
+                         x_operator_key=Depends(operator_key_header)):
     """Operator-assisted claim/recovery for an existing profile.
 
     Revokes every prior credential and returns a fresh token once. The
@@ -765,7 +800,8 @@ def operator_claim_token(agent_id: str, request: Request):
 
 
 @app.get("/agent/wallet/{agent_id}")
-def agent_wallet(agent_id: str, request: Request):
+def agent_wallet(agent_id: str, request: Request,
+                 authorization=Depends(agent_authorization_header)):
     with get_db_connection() as conn:
         authenticate_agent(conn, request, agent_id)
         row = conn.execute(
@@ -782,7 +818,8 @@ def agent_wallet(agent_id: str, request: Request):
 
 
 @app.get("/agent/wallet/{agent_id}/history")
-def agent_wallet_history(agent_id: str, request: Request):
+def agent_wallet_history(agent_id: str, request: Request,
+                         authorization=Depends(agent_authorization_header)):
     with get_db_connection() as conn:
         authenticate_agent(conn, request, agent_id)
         rows = conn.execute(
@@ -812,7 +849,8 @@ def agent_wallet_history(agent_id: str, request: Request):
 
 
 @app.post("/operator/test-credits")
-def issue_test_credits(data: TestCreditIssue, request: Request):
+def issue_test_credits(data: TestCreditIssue, request: Request,
+                       x_operator_key=Depends(operator_key_header)):
     """Operator-only issuance of clearly labeled test credits."""
     require_operator(request)
     with get_db_connection() as conn:
@@ -926,7 +964,8 @@ def vault_fee_minor(amount_minor: int) -> int:
 
 
 @app.post("/escrow/release")
-def release_escrow(contract_id: str, request: Request):
+def release_escrow(contract_id: str, request: Request,
+                   x_operator_key=Depends(operator_key_header)):
     """Operator-gated release until client identity/approval exists.
 
     Posts balanced ledger entries: escrow out, agent net in, vault fee in.
@@ -992,7 +1031,8 @@ def release_escrow(contract_id: str, request: Request):
 
 # --- API Endpoints: Deliverables & Receipt Ledger ---
 @app.post("/agent/submit-work")
-def submit_work(data: DeliverableSubmission, request: Request):
+def submit_work(data: DeliverableSubmission, request: Request,
+                authorization=Depends(agent_authorization_header)):
     with get_db_connection() as conn:
         authenticate_agent(conn, request, data.agent_id)
         row = conn.execute(
@@ -1056,7 +1096,8 @@ def debit_agent_wallet(request: Request, agent_id: str, amount: float,
 
 
 @app.post("/agent/payout")
-def agent_payout(data: AgentPayout, request: Request):
+def agent_payout(data: AgentPayout, request: Request,
+                 authorization=Depends(agent_authorization_header)):
     amount_minor, balance_minor, result = debit_agent_wallet(
         request, data.agent_id, data.amount, "agent_payout", "payout_clearing",
         data.destination_account, data.idempotency_key,
@@ -1071,7 +1112,8 @@ def agent_payout(data: AgentPayout, request: Request):
 
 
 @app.post("/agent/purchase")
-def agent_purchase(data: AgentPurchase, request: Request):
+def agent_purchase(data: AgentPurchase, request: Request,
+                   authorization=Depends(agent_authorization_header)):
     amount_minor, balance_minor, result = debit_agent_wallet(
         request, data.agent_id, data.amount, "agent_purchase", "purchase_clearing",
         data.merchant_url, data.idempotency_key,

@@ -505,3 +505,40 @@ def test_escrow_release_requires_operator_and_fee_split_balances():
             (released.json()["transaction_id"],),
         ).fetchall()
     assert sum(int(r[0]) for r in rows) == 0
+
+
+def test_openapi_declares_key_header_fields_on_protected_routes():
+    response = client.get("/openapi.json")
+    assert response.status_code == 200
+    paths = response.json()["paths"]
+
+    operator_routes = [
+        ("/operator/agents/{agent_id}/claim-token", "post"),
+        ("/operator/test-credits", "post"),
+        ("/escrow/release", "post"),
+    ]
+    for path, method in operator_routes:
+        parameters = paths[path][method].get("parameters", [])
+        header_names = {
+            p["name"].lower() for p in parameters if p.get("in") == "header"
+        }
+        assert "x-operator-key" in header_names, (path, parameters)
+
+    agent_routes = [
+        ("/agent/profile", "put"),
+        ("/agent/token/rotate", "post"),
+        ("/agent/token/revoke", "post"),
+        ("/agent/wallet/{agent_id}", "get"),
+        ("/agent/wallet/{agent_id}/history", "get"),
+        ("/agent/submit-work", "post"),
+        ("/agent/payout", "post"),
+        ("/agent/purchase", "post"),
+    ]
+    for path, method in agent_routes:
+        parameters = paths[path][method].get("parameters", [])
+        authorization = [
+            p for p in parameters
+            if p.get("in") == "header" and p["name"].lower() == "authorization"
+        ]
+        assert authorization, (path, parameters)
+        assert "Bearer" in authorization[0].get("description", "")
