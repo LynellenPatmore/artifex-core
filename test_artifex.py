@@ -106,6 +106,8 @@ def test_postgres_connection_translates_placeholders_and_schema_types():
     assert "CREATE TABLE IF NOT EXISTS receipt_ledger" in schema_sql
     assert "CREATE TABLE IF NOT EXISTS agent_credentials" in schema_sql
     assert "CREATE TABLE IF NOT EXISTS client_sessions" in schema_sql
+    assert "CREATE TABLE IF NOT EXISTS client_recovery_codes" in schema_sql
+    assert "CREATE TABLE IF NOT EXISTS client_recovery_attempts" in schema_sql
     assert "ALTER TABLE clients ADD COLUMN password_hash" in schema_sql
     assert "CREATE TABLE IF NOT EXISTS ledger_entries" in schema_sql
     assert "BIGINT" in schema_sql
@@ -543,11 +545,11 @@ def test_client_registration_normalizes_email_and_hashes_password():
         },
     )
     assert registered.status_code == 200, registered.text
-    assert registered.json() == {
-        "status": "success",
-        "client_email": normalized,
-        "name": "Human Tester",
-    }
+    assert registered.json()["status"] == "success"
+    assert registered.json()["client_email"] == normalized
+    assert registered.json()["name"] == "Human Tester"
+    assert registered.json()["recovery_code_active"] is False
+    assert "create an account recovery code" in registered.json()["recovery_notice"]
     assert CLIENT_PASSWORD not in registered.text
 
     duplicate = client.post(
@@ -783,6 +785,7 @@ def test_openapi_declares_security_schemes_on_protected_routes():
         ("/operator/test-credits", "post"),
         ("/escrow/release", "post"),
         ("/operator/escrows/{contract_id}/refund", "post"),
+        ("/operator/clients/recovery-code", "post"),
     ]
     for path, method in operator_routes:
         operation = paths[path][method]
@@ -808,6 +811,8 @@ def test_openapi_declares_security_schemes_on_protected_routes():
         ("/client/profile", "get"),
         ("/client/profile", "put"),
         ("/client/password", "post"),
+        ("/client/recovery/status", "get"),
+        ("/client/recovery/code", "post"),
         ("/client/escrows", "get"),
         ("/client/escrows/{contract_id}/approve", "post"),
         ("/client/escrows/{contract_id}/request-revision", "post"),
@@ -820,6 +825,11 @@ def test_openapi_declares_security_schemes_on_protected_routes():
             path,
             operation,
         )
+
+    reset = paths["/client/recovery/reset"]["post"]
+    assert "security" not in reset
+    assert "generic" in reset.get("description", "")
+    assert "throttled" in reset.get("description", "")
 
     escrow_create = paths["/escrow/create"]["post"]
     description = escrow_create.get("description", "")
@@ -848,7 +858,7 @@ def test_client_portal_feedback_is_visible_and_immediate():
     # Register success clears the password, prefills login, and says next step.
     assert "document.getElementById('register_password').value = ''" in html
     assert "document.getElementById('login_email').value" in html
-    assert "Next step: log in below." in html
+    assert "Next step: log in below, then create a recovery code" in html
     # Non-JSON / network failures still produce visible feedback.
     assert "Could not reach Artifex." in html
     assert "response.text()" in html
@@ -1196,7 +1206,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.7.0"
+    assert spec["info"]["version"] == "3.8.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1498,7 +1508,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.7.0"
+    assert spec["info"]["version"] == "3.8.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1802,7 +1812,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.7.0"
+    assert spec["info"]["version"] == "3.8.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -1818,3 +1828,379 @@ def test_marketplace_page_and_openapi_security():
     assert hire.get("security") == [{"ClientBearerToken": []}]
     for path in ("/listings", "/listings/{listing_id}"):
         assert "security" not in paths[path]["get"], path
+
+
+# --- Phase 2 human account recovery tests ---
+
+def generate_recovery_code(client_token, password=CLIENT_PASSWORD):
+    response = client.post(
+        "/client/recovery/code",
+        json={"current_password": password},
+        headers=auth(client_token),
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["recovery_code"]
+
+
+def reset_with_code(email, code, new_password="replacement password value"):
+    return client.post(
+        "/client/recovery/reset",
+        json={
+            "client_email": email,
+            "recovery_code": code,
+            "new_password": new_password,
+        },
+    )
+
+
+def test_recovery_code_generation_status_hashing_and_regeneration():
+    email, token = register_client()
+
+    profile = client.get("/client/profile", headers=auth(token))
+    assert profile.json()["recovery_code_active"] is False
+    assert profile.json()["recovery_code_expires_at"] is None
+    status = client.get("/client/recovery/status", headers=auth(token))
+    assert status.status_code == 200, status.text
+    assert status.json()["recovery_code_active"] is False
+
+    assert client.post(
+        "/client/recovery/code", json={"current_password": CLIENT_PASSWORD}
+    ).status_code == 401
+    wrong = client.post(
+        "/client/recovery/code",
+        json={"current_password": "wrong password value"},
+        headers=auth(token),
+    )
+    assert wrong.status_code == 401
+    assert client.get(
+        "/client/recovery/status", headers=auth(token)
+    ).json()["recovery_code_active"] is False
+
+    generated = client.post(
+        "/client/recovery/code",
+        json={"current_password": CLIENT_PASSWORD},
+        headers=auth(token),
+    )
+    assert generated.status_code == 200, generated.text
+    code = generated.json()["recovery_code"]
+    assert code.startswith("ARTIFEX-")
+    assert generated.json()["recovery_code_active"] is True
+    assert generated.json()["recovery_code_expires_at"] > artifex_core._now()
+
+    status = client.get("/client/recovery/status", headers=auth(token))
+    assert status.json()["recovery_code_active"] is True
+    assert code not in status.text
+    profile = client.get("/client/profile", headers=auth(token))
+    assert profile.json()["recovery_code_active"] is True
+    assert code not in profile.text
+
+    with artifex_core.get_db_connection() as conn:
+        rows = conn.execute(
+            "SELECT code_hash, kind, issued_by, used_at, revoked_at "
+            "FROM client_recovery_codes WHERE lower(client_email) = ?",
+            (email,),
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == artifex_core.hash_token(
+        artifex_core.normalize_recovery_code(code)
+    )
+    assert code not in str(rows)
+    assert rows[0][1:] == ("self", "client", None, None)
+    assert rows[0][0] not in status.text
+    assert rows[0][0] not in profile.text
+
+    # Regeneration revokes the prior unused code.
+    replacement = generate_recovery_code(token)
+    assert replacement != code
+    old_reset = reset_with_code(email, code)
+    assert old_reset.status_code == 401
+    assert old_reset.json() == {"detail": "Invalid email or recovery code."}
+    with artifex_core.get_db_connection() as conn:
+        states = conn.execute(
+            "SELECT revoked_at FROM client_recovery_codes "
+            "WHERE lower(client_email) = ? ORDER BY created_at",
+            (email,),
+        ).fetchall()
+    assert states[0][0] is not None
+    assert states[1][0] is None
+
+
+def test_recovery_reset_success_revokes_sessions_and_code_is_one_time():
+    email, token = register_client()
+    second_login = client.post(
+        "/client/login", json={"client_email": email, "password": CLIENT_PASSWORD}
+    )
+    second_token = second_login.json()["access_token"]
+    client.cookies.clear()
+    code = generate_recovery_code(token)
+
+    wrong = reset_with_code(email, "ARTIFEX-0000-0000-0000-0000-0000-0000-0000-0000")
+    unknown = reset_with_code(
+        f"{unique('unknown-recovery')}@example.com", code
+    )
+    assert wrong.status_code == unknown.status_code == 401
+    assert wrong.json() == unknown.json() == {
+        "detail": "Invalid email or recovery code."
+    }
+
+    # Case, spacing, hyphens, and the optional prefix do not matter.
+    messy_code = " " + code.lower().replace("-", " ") + " "
+    reset = reset_with_code(email.upper(), messy_code)
+    assert reset.status_code == 200, reset.text
+    assert "access_token" not in reset.json()
+    assert reset.json()["recovery_code_active"] is False
+
+    # Every prior session is revoked; old password fails, new one works.
+    assert client.get("/client/profile", headers=auth(token)).status_code == 401
+    assert client.get(
+        "/client/profile", headers=auth(second_token)
+    ).status_code == 401
+    assert client.post(
+        "/client/login", json={"client_email": email, "password": CLIENT_PASSWORD}
+    ).status_code == 401
+    new_login = client.post(
+        "/client/login",
+        json={"client_email": email, "password": "replacement password value"},
+    )
+    assert new_login.status_code == 200, new_login.text
+    assert new_login.json()["recovery_code_active"] is False
+    client.cookies.clear()
+
+    reuse = reset_with_code(email, code, "another replacement password")
+    assert reuse.status_code == 401
+    assert reuse.json() == wrong.json()
+    with artifex_core.get_db_connection() as conn:
+        audit = conn.execute(
+            "SELECT password_reset_at, password_reset_by FROM clients "
+            "WHERE lower(client_email) = ?",
+            (email,),
+        ).fetchone()
+        code_row = conn.execute(
+            "SELECT used_at FROM client_recovery_codes "
+            "WHERE lower(client_email) = ?",
+            (email,),
+        ).fetchone()
+    assert audit[0] is not None and audit[1] == "recovery_code"
+    assert code_row[0] is not None
+
+
+def test_recovery_reset_expired_code_and_lockout_expires():
+    email, token = register_client()
+    expired_code = generate_recovery_code(token)
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE client_recovery_codes SET expires_at = ? "
+            "WHERE lower(client_email) = ?",
+            (artifex_core._now() - 1, email),
+        )
+        conn.commit()
+    expired = reset_with_code(email, expired_code)
+    assert expired.status_code == 401
+    assert expired.json() == {"detail": "Invalid email or recovery code."}
+    assert client.get(
+        "/client/recovery/status", headers=auth(token)
+    ).json()["recovery_code_active"] is False
+
+    # Fresh account/code for lockout so the expired-code failure above
+    # does not blur the exact threshold.
+    locked_email, locked_token = register_client()
+    code = generate_recovery_code(locked_token)
+    for _ in range(artifex_core.CLIENT_RECOVERY_MAX_FAILURES):
+        failed = reset_with_code(
+            locked_email,
+            "ARTIFEX-1111-1111-1111-1111-1111-1111-1111-1111",
+        )
+        assert failed.status_code == 401
+        assert failed.json() == expired.json()
+    # Even the correct code is generically rejected during the lock.
+    during_lock = reset_with_code(locked_email, code)
+    assert during_lock.status_code == 401
+    assert during_lock.json() == expired.json()
+    with artifex_core.get_db_connection() as conn:
+        attempt = conn.execute(
+            "SELECT failed_count, locked_until FROM client_recovery_attempts "
+            "WHERE lower(client_email) = ?",
+            (locked_email,),
+        ).fetchone()
+    assert attempt[0] == artifex_core.CLIENT_RECOVERY_MAX_FAILURES
+    assert attempt[1] > artifex_core._now()
+
+    # The lock is temporary, never permanent.
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE client_recovery_attempts SET locked_until = ? "
+            "WHERE lower(client_email) = ?",
+            (artifex_core._now() - 1, locked_email),
+        )
+        conn.commit()
+    assert reset_with_code(locked_email, code).status_code == 200
+    with artifex_core.get_db_connection() as conn:
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM client_recovery_attempts "
+            "WHERE lower(client_email) = ?",
+            (locked_email,),
+        ).fetchone()[0]
+    assert remaining == 0
+
+
+def test_operator_claim_code_for_legacy_client_and_reuse_expiry():
+    legacy_email = f"{unique('legacy-recovery')}@example.com"
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO clients (client_email, name) VALUES (?, ?)",
+            (legacy_email.upper(), "Legacy Human"),
+        )
+        conn.commit()
+
+    unknown = client.post(
+        "/operator/clients/recovery-code",
+        json={"client_email": f"{unique('missing')}@example.com"},
+        headers=OPERATOR,
+    )
+    assert unknown.status_code == 404
+
+    first = client.post(
+        "/operator/clients/recovery-code",
+        json={"client_email": legacy_email.upper()},
+        headers=OPERATOR,
+    )
+    assert first.status_code == 200, first.text
+    first_code = first.json()["recovery_code"]
+    assert first.json()["kind"] == "operator"
+    assert first.json()["client_email"] == legacy_email
+
+    # Issuing again revokes the prior operator code.
+    second = client.post(
+        "/operator/clients/recovery-code",
+        json={"client_email": legacy_email},
+        headers=OPERATOR,
+    )
+    assert second.status_code == 200, second.text
+    second_code = second.json()["recovery_code"]
+    assert reset_with_code(legacy_email, first_code).status_code == 401
+
+    # Expired operator codes fail generically; a fresh one claims the
+    # legacy account by setting its first password.
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE client_recovery_codes SET expires_at = ? "
+            "WHERE lower(client_email) = ? AND used_at IS NULL "
+            "AND revoked_at IS NULL",
+            (artifex_core._now() - 1, legacy_email),
+        )
+        conn.commit()
+    assert reset_with_code(legacy_email, second_code).status_code == 401
+
+    third = client.post(
+        "/operator/clients/recovery-code",
+        json={"client_email": legacy_email},
+        headers=OPERATOR,
+    )
+    third_code = third.json()["recovery_code"]
+    assert reset_with_code(legacy_email, third_code).status_code == 200
+    login = client.post(
+        "/client/login",
+        json={"client_email": legacy_email,
+              "password": "replacement password value"},
+    )
+    assert login.status_code == 200, login.text
+    client.cookies.clear()
+    assert reset_with_code(
+        legacy_email, third_code, "another replacement password"
+    ).status_code == 401
+    with artifex_core.get_db_connection() as conn:
+        audit = conn.execute(
+            "SELECT password_reset_by FROM clients "
+            "WHERE lower(client_email) = ?",
+            (legacy_email,),
+        ).fetchone()
+        kinds = conn.execute(
+            "SELECT DISTINCT kind, issued_by FROM client_recovery_codes "
+            "WHERE lower(client_email) = ?",
+            (legacy_email,),
+        ).fetchall()
+    assert audit[0] == "operator_claim"
+    assert kinds == [("operator", "operator")]
+
+
+def test_recovery_cross_role_rejection_and_cookie_csrf():
+    agent_id, agent_token = register_agent()
+    email, client_token = register_client()
+
+    # Agent and operator credentials do not authenticate as a client.
+    for bad_token in (agent_token, "test-operator-key"):
+        assert client.get(
+            "/client/recovery/status", headers=auth(bad_token)
+        ).status_code == 401
+        assert client.post(
+            "/client/recovery/code",
+            json={"current_password": CLIENT_PASSWORD},
+            headers=auth(bad_token),
+        ).status_code == 401
+    # Client/agent credentials do not authenticate as the operator.
+    for bad_key in (client_token, agent_token):
+        assert client.post(
+            "/operator/clients/recovery-code",
+            json={"client_email": email},
+            headers={"X-Operator-Key": bad_key},
+        ).status_code == 403
+    assert client.post(
+        "/operator/clients/recovery-code",
+        json={"client_email": email},
+    ).status_code == 403
+
+    # Cookie-authenticated generation keeps the CSRF guard.
+    browser = TestClient(artifex_core.app)
+    login = browser.post(
+        "/client/login", json={"client_email": email, "password": CLIENT_PASSWORD}
+    )
+    assert login.status_code == 200, login.text
+    assert browser.get("/client/recovery/status").status_code == 200
+    assert browser.post(
+        "/client/recovery/code", json={"current_password": CLIENT_PASSWORD}
+    ).status_code == 403
+    generated = browser.post(
+        "/client/recovery/code",
+        json={"current_password": CLIENT_PASSWORD},
+        headers={"X-Artifex-Request": "1"},
+    )
+    assert generated.status_code == 200, generated.text
+    assert generated.json()["recovery_code"].startswith("ARTIFEX-")
+
+
+def test_client_portal_recovery_forms_and_prompts():
+    response = client.get("/client/portal")
+    assert response.status_code == 200
+    html = response.text
+    for hook in (
+        'id="forgotPasswordForm"',
+        'id="recovery_email"',
+        'id="recovery_code"',
+        'id="recovery_new_password"',
+        'id="forgotPasswordButton"',
+        "Forgot password?",
+        "Resetting password…",
+        "postJson('/client/recovery/reset'",
+        "Password reset. Log in with your new password",
+        'id="recoverySection"',
+        'id="recoveryStatus"',
+        'id="recovery_current_password"',
+        'id="generateRecoveryCodeButton"',
+        'id="recoveryCodeBox"',
+        'id="hideRecoveryCodeButton"',
+        "Account recovery",
+        "Anyone with your email and this code can reset your password",
+        "Generating recovery code…",
+        "postJson('/client/recovery/code'",
+        "codeBox.value = json.recovery_code",
+        "No active recovery code yet.",
+        "Please create a recovery code below",
+        "clearRecoverySecrets()",
+        "document.getElementById('recovery_code').value = ''",
+        "document.getElementById('recovery_new_password').value = ''",
+        "document.getElementById('recovery_current_password').value = ''",
+    ):
+        assert hook in html, hook
+    assert "innerHTML" not in html
+    assert "localStorage" not in html
+    assert "sessionStorage" not in html
