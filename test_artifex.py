@@ -33,6 +33,23 @@ def auth(token):
     return {"Authorization": f"Bearer {token}"}
 
 
+CLIENT_PASSWORD = "correct horse battery staple"
+
+
+def register_client(email=None, name="Test Client", password=CLIENT_PASSWORD):
+    email = email or f"{unique('client')}@example.com"
+    registered = client.post(
+        "/client/register",
+        json={"client_email": email, "name": name, "password": password},
+    )
+    assert registered.status_code == 200, registered.text
+    logged_in = client.post(
+        "/client/login", json={"client_email": email, "password": password}
+    )
+    assert logged_in.status_code == 200, logged_in.text
+    return email, logged_in.json()["access_token"]
+
+
 OPERATOR = {"X-Operator-Key": "test-operator-key"}
 
 
@@ -65,7 +82,7 @@ def test_postgres_connection_translates_placeholders_and_schema_types():
             executed.append((sql, params))
 
         def fetchone(self):
-            return (1,)
+            return None
 
         def fetchall(self):
             return []
@@ -85,6 +102,8 @@ def test_postgres_connection_translates_placeholders_and_schema_types():
     assert "CREATE TABLE IF NOT EXISTS agents" in schema_sql
     assert "CREATE TABLE IF NOT EXISTS receipt_ledger" in schema_sql
     assert "CREATE TABLE IF NOT EXISTS agent_credentials" in schema_sql
+    assert "CREATE TABLE IF NOT EXISTS client_sessions" in schema_sql
+    assert "ALTER TABLE clients ADD COLUMN password_hash" in schema_sql
     assert "CREATE TABLE IF NOT EXISTS ledger_entries" in schema_sql
     assert "BIGINT" in schema_sql
 
@@ -154,13 +173,11 @@ def test_operator_portal_accepts_env_key_and_rejects_wrong_key(monkeypatch):
 
 def test_basic_escrow_flow():
     agent_id, token = register_agent()
-    email = f"{unique('client')}@example.com"
-    registered = client.post("/client/register", json={"client_email": email, "name": "Test Client"})
-    assert registered.status_code == 200
-
+    email, client_token = register_client()
     created = client.post(
         "/escrow/create",
-        json={"client_email": email, "agent_id": agent_id, "amount": 250.0},
+        json={"agent_id": agent_id, "amount": 250.0},
+        headers=auth(client_token),
     )
     assert created.status_code == 200, created.text
     contract_id = created.json()["contract_id"]
@@ -190,13 +207,11 @@ def test_basic_escrow_flow():
 
 def test_wallet_debit_cannot_overdraw():
     agent_id, token = register_agent()
-    email = f"{unique('client')}@example.com"
-    assert client.post(
-        "/client/register", json={"client_email": email, "name": "Test Client"}
-    ).status_code == 200
+    email, client_token = register_client()
     created = client.post(
         "/escrow/create",
-        json={"client_email": email, "agent_id": agent_id, "amount": 100.0},
+        json={"agent_id": agent_id, "amount": 100.0},
+        headers=auth(client_token),
     )
     assert created.status_code == 200, created.text
     released = client.post(
@@ -299,9 +314,12 @@ def test_profile_update_own_only():
 def test_submit_payout_purchase_require_own_token():
     agent_id, token = register_agent()
     _, other_token = register_agent()
-    email = f"{unique('client')}@example.com"
-    assert client.post("/client/register", json={"client_email": email, "name": "C"}).status_code == 200
-    created = client.post("/escrow/create", json={"client_email": email, "agent_id": agent_id, "amount": 50.0})
+    email, client_token = register_client(name="C")
+    created = client.post(
+        "/escrow/create",
+        json={"agent_id": agent_id, "amount": 50.0},
+        headers=auth(client_token),
+    )
     contract_id = created.json()["contract_id"]
     submit = {"contract_id": contract_id, "agent_id": agent_id, "deliverable_data": "work"}
     assert client.post("/agent/submit-work", json=submit).status_code == 401
@@ -481,10 +499,11 @@ def test_legacy_balance_migration_is_idempotent():
 
 def test_escrow_release_requires_operator_and_fee_split_balances():
     agent_id, token = register_agent()
-    email = f"{unique('client')}@example.com"
-    assert client.post("/client/register", json={"client_email": email, "name": "C"}).status_code == 200
+    email, client_token = register_client(name="C")
     created = client.post(
-        "/escrow/create", json={"client_email": email, "agent_id": agent_id, "amount": 1000.0}
+        "/escrow/create",
+        json={"agent_id": agent_id, "amount": 1000.0},
+        headers=auth(client_token),
     )
     contract_id = created.json()["contract_id"]
     assert client.post("/escrow/release", params={"contract_id": contract_id}).status_code == 403
@@ -507,6 +526,237 @@ def test_escrow_release_requires_operator_and_fee_split_balances():
     assert sum(int(r[0]) for r in rows) == 0
 
 
+# --- Phase 2 human/client account tests ---
+
+def test_client_registration_normalizes_email_and_hashes_password():
+    email = f"{unique('MixedCase')}@Example.COM"
+    normalized = email.lower()
+    registered = client.post(
+        "/client/register",
+        json={
+            "client_email": f"  {email}  ",
+            "name": "  Human Tester  ",
+            "password": CLIENT_PASSWORD,
+        },
+    )
+    assert registered.status_code == 200, registered.text
+    assert registered.json() == {
+        "status": "success",
+        "client_email": normalized,
+        "name": "Human Tester",
+    }
+    assert CLIENT_PASSWORD not in registered.text
+
+    duplicate = client.post(
+        "/client/register",
+        json={
+            "client_email": normalized.upper(),
+            "name": "Takeover",
+            "password": "another long password",
+        },
+    )
+    assert duplicate.status_code == 409
+
+    with artifex_core.get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT name, password_hash FROM clients WHERE client_email = ?",
+            (normalized,),
+        ).fetchone()
+    assert row[0] == "Human Tester"
+    assert row[1].startswith("scrypt$16384$8$1$")
+    assert CLIENT_PASSWORD not in row[1]
+    assert artifex_core.verify_client_password(CLIENT_PASSWORD, row[1])
+    assert not artifex_core.verify_client_password("wrong password value", row[1])
+
+    logged_in = client.post(
+        "/client/login",
+        json={"client_email": email.upper(), "password": CLIENT_PASSWORD},
+    )
+    assert logged_in.status_code == 200, logged_in.text
+    token = logged_in.json()["access_token"]
+    assert token.startswith("artifex_client_") and len(token) > 40
+    assert row[1] not in logged_in.text
+    with artifex_core.get_db_connection() as conn:
+        session = conn.execute(
+            "SELECT token_hash, expires_at, revoked_at FROM client_sessions "
+            "WHERE client_email = ?",
+            (normalized,),
+        ).fetchone()
+    assert session[0] == artifex_core.hash_token(token)
+    assert session[0] != token
+    assert session[1] > artifex_core._now()
+    assert session[2] is None
+
+
+def test_client_login_failures_are_generic_and_legacy_cannot_be_claimed():
+    email, _ = register_client()
+    wrong = client.post(
+        "/client/login",
+        json={"client_email": email, "password": "wrong password value"},
+    )
+    unknown = client.post(
+        "/client/login",
+        json={
+            "client_email": f"{unique('unknown')}@example.com",
+            "password": "wrong password value",
+        },
+    )
+    assert wrong.status_code == unknown.status_code == 401
+    assert wrong.json() == unknown.json() == {
+        "detail": "Invalid email or password."
+    }
+
+    legacy_email = f"{unique('legacy-client')}@example.com"
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO clients (client_email, name) VALUES (?, ?)",
+            (legacy_email.upper(), "Legacy Client"),
+        )
+        conn.commit()
+
+    claim = client.post(
+        "/client/register",
+        json={
+            "client_email": legacy_email,
+            "name": "Claimant",
+            "password": CLIENT_PASSWORD,
+        },
+    )
+    assert claim.status_code == 409
+    legacy_login = client.post(
+        "/client/login",
+        json={"client_email": legacy_email, "password": CLIENT_PASSWORD},
+    )
+    assert legacy_login.status_code == 401
+    assert legacy_login.json() == wrong.json()
+    with artifex_core.get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT name, password_hash FROM clients "
+            "WHERE lower(client_email) = ?",
+            (legacy_email,),
+        ).fetchone()
+    assert row == ("Legacy Client", None)
+
+
+def test_client_logout_expiry_profile_and_password_change():
+    email, token = register_client(name="First Name")
+    other_email, other_token = register_client(name="Other Human")
+
+    assert client.get("/client/profile").status_code == 401
+    profile = client.get("/client/profile", headers=auth(token))
+    assert profile.status_code == 200, profile.text
+    assert profile.json()["client_email"] == email
+    assert profile.json()["name"] == "First Name"
+
+    updated = client.put(
+        "/client/profile", json={"name": "Updated Name"}, headers=auth(token)
+    )
+    assert updated.status_code == 200, updated.text
+    assert client.get("/client/profile", headers=auth(token)).json()["name"] == "Updated Name"
+    other_profile = client.get("/client/profile", headers=auth(other_token))
+    assert other_profile.json()["client_email"] == other_email
+    assert other_profile.json()["name"] == "Other Human"
+
+    second_login = client.post(
+        "/client/login", json={"client_email": email, "password": CLIENT_PASSWORD}
+    )
+    second_token = second_login.json()["access_token"]
+    wrong_change = client.post(
+        "/client/password",
+        json={
+            "current_password": "wrong password value",
+            "new_password": "new correct horse battery",
+        },
+        headers=auth(token),
+    )
+    assert wrong_change.status_code == 401
+    changed = client.post(
+        "/client/password",
+        json={
+            "current_password": CLIENT_PASSWORD,
+            "new_password": "new correct horse battery",
+        },
+        headers=auth(token),
+    )
+    assert changed.status_code == 200, changed.text
+    # Current session survives; the other session is revoked.
+    assert client.get("/client/profile", headers=auth(token)).status_code == 200
+    assert client.get("/client/profile", headers=auth(second_token)).status_code == 401
+    assert client.post(
+        "/client/login", json={"client_email": email, "password": CLIENT_PASSWORD}
+    ).status_code == 401
+    assert client.post(
+        "/client/login",
+        json={"client_email": email, "password": "new correct horse battery"},
+    ).status_code == 200
+
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE client_sessions SET expires_at = ? WHERE token_hash = ?",
+            (artifex_core._now() - 1, artifex_core.hash_token(token)),
+        )
+        conn.commit()
+    assert client.get("/client/profile", headers=auth(token)).status_code == 401
+
+    fresh_login = client.post(
+        "/client/login",
+        json={"client_email": email, "password": "new correct horse battery"},
+    )
+    fresh_token = fresh_login.json()["access_token"]
+    assert client.post("/client/logout", headers=auth(fresh_token)).status_code == 200
+    assert client.get("/client/profile", headers=auth(fresh_token)).status_code == 401
+
+
+def test_client_escrow_auth_ownership_list_and_cross_role_rejection():
+    agent_id, agent_token = register_agent()
+    email, client_token = register_client()
+    other_email, other_client_token = register_client()
+    payload = {"agent_id": agent_id, "amount": 125.0}
+
+    assert client.post("/escrow/create", json=payload).status_code == 401
+    assert client.post(
+        "/escrow/create", json=payload, headers=auth(agent_token)
+    ).status_code == 401
+    assert client.post(
+        "/escrow/create", json=payload, headers=auth("test-operator-key")
+    ).status_code == 401
+    assert client.get("/client/profile", headers=auth(agent_token)).status_code == 401
+    assert client.get(
+        f"/agent/wallet/{agent_id}", headers=auth(client_token)
+    ).status_code == 401
+
+    impersonation = client.post(
+        "/escrow/create",
+        json={**payload, "client_email": other_email},
+        headers=auth(client_token),
+    )
+    assert impersonation.status_code == 403
+
+    created = client.post(
+        "/escrow/create",
+        json={**payload, "client_email": email.upper()},
+        headers=auth(client_token),
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["client_email"] == email
+    contract_id = created.json()["contract_id"]
+
+    mine = client.get("/client/escrows", headers=auth(client_token))
+    assert mine.status_code == 200, mine.text
+    assert [e["contract_id"] for e in mine.json()["escrows"]] == [contract_id]
+    assert mine.json()["escrows"][0]["amount_minor"] == 12500
+    theirs = client.get("/client/escrows", headers=auth(other_client_token))
+    assert theirs.status_code == 200
+    assert contract_id not in [e["contract_id"] for e in theirs.json()["escrows"]]
+
+    # A client token is not an operator key.
+    assert client.post(
+        "/escrow/release",
+        params={"contract_id": contract_id},
+        headers={"X-Operator-Key": client_token},
+    ).status_code == 403
+
+
 def test_openapi_declares_security_schemes_on_protected_routes():
     response = client.get("/openapi.json")
     assert response.status_code == 200
@@ -522,6 +772,8 @@ def test_openapi_declares_security_schemes_on_protected_routes():
         "name": "X-Operator-Key",
         "description": "Operator key (the ARTIFEX_OPERATOR_KEY value set on the host)",
     }
+    assert schemes["ClientBearerToken"]["type"] == "http"
+    assert schemes["ClientBearerToken"]["scheme"] == "bearer"
 
     operator_routes = [
         ("/operator/agents/{agent_id}/claim-token", "post"),
@@ -546,11 +798,22 @@ def test_openapi_declares_security_schemes_on_protected_routes():
         operation = paths[path][method]
         assert operation.get("security") == [{"AgentBearerToken": []}], (path, operation)
 
-    # Escrow creation is intentionally unauthenticated until Phase 2 client
-    # identity exists, and the spec must label it that way.
+    client_routes = [
+        ("/client/logout", "post"),
+        ("/client/profile", "get"),
+        ("/client/profile", "put"),
+        ("/client/password", "post"),
+        ("/client/escrows", "get"),
+        ("/escrow/create", "post"),
+    ]
+    for path, method in client_routes:
+        operation = paths[path][method]
+        assert operation.get("security") == [{"ClientBearerToken": []}], (
+            path,
+            operation,
+        )
+
     escrow_create = paths["/escrow/create"]["post"]
-    assert not escrow_create.get("security")
     description = escrow_create.get("description", "")
-    assert "no client authentication" in description
-    assert "Phase 2" in description
+    assert "Client authentication is required" in description
     assert "test-credit" in description

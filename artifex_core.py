@@ -3,6 +3,7 @@ from fastapi.security import APIKeyHeader, HTTPBearer
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from pydantic import BaseModel, Field, field_validator
 import sqlite3
+import base64
 import hashlib
 import hmac
 import html
@@ -18,7 +19,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.3.0"
+    version="3.4.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -164,6 +165,27 @@ def ensure_schema(conn):
         "CREATE INDEX IF NOT EXISTS idx_agent_credentials_agent "
         "ON agent_credentials (agent_id)"
     )
+    # Phase 2: human/client accounts. Existing clients gain nullable account
+    # columns; passwordless legacy rows remain unable to log in or be claimed
+    # by re-registering the same email. Only password/session hashes are stored.
+    _add_column_if_missing(conn, "clients", "password_hash", "TEXT")
+    _add_column_if_missing(conn, "clients", "created_at", number_type)
+    _add_column_if_missing(conn, "clients", "updated_at", number_type)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS client_sessions (
+            session_id TEXT PRIMARY KEY,
+            client_email TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_at {number_type} NOT NULL,
+            last_used_at {number_type},
+            expires_at {number_type} NOT NULL,
+            revoked_at {number_type}
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_client_sessions_email "
+        "ON client_sessions (client_email)"
+    )
     # Phase 1: append-only double-entry-style ledger in integer minor units.
     # Balances are derived by summing entries; agents.wallet_balance is kept
     # only as a legacy mirror and is never the source of truth.
@@ -291,6 +313,15 @@ agent_bearer_token = HTTPBearer(
         "in Swagger's Authorize dialog, enter only the token."
     ),
 )
+client_bearer_token = HTTPBearer(
+    scheme_name="ClientBearerToken",
+    auto_error=False,
+    description=(
+        "Human/client session token from POST /client/login. Send as "
+        "Authorization: Bearer <access_token>; in Swagger's Authorize "
+        "dialog, enter only the token."
+    ),
+)
 operator_key = APIKeyHeader(
     name="X-Operator-Key",
     scheme_name="OperatorKey",
@@ -326,6 +357,133 @@ def authenticate_agent(conn, request: Request, expected_agent_id: str):
         (_now(), credential_id),
     )
     return credential_id
+
+
+# --- Phase 2 human/client identity helpers ---
+CLIENT_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+_PASSWORD_SCRYPT_N = 16384
+_PASSWORD_SCRYPT_R = 8
+_PASSWORD_SCRYPT_P = 1
+_PASSWORD_SCRYPT_DKLEN = 64
+
+
+def normalize_client_email(value: str) -> str:
+    return value.strip().lower()
+
+
+def hash_client_password(password: str) -> str:
+    """Hash a client password with salted scrypt and encoded parameters."""
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=_PASSWORD_SCRYPT_N,
+        r=_PASSWORD_SCRYPT_R,
+        p=_PASSWORD_SCRYPT_P,
+        dklen=_PASSWORD_SCRYPT_DKLEN,
+        maxmem=64 * 1024 * 1024,
+    )
+    return "$".join((
+        "scrypt",
+        str(_PASSWORD_SCRYPT_N),
+        str(_PASSWORD_SCRYPT_R),
+        str(_PASSWORD_SCRYPT_P),
+        base64.urlsafe_b64encode(salt).decode("ascii"),
+        base64.urlsafe_b64encode(derived).decode("ascii"),
+    ))
+
+
+def verify_client_password(password: str, encoded_hash) -> bool:
+    """Verify a scrypt password hash; malformed/legacy values fail closed."""
+    if not encoded_hash:
+        # Spend comparable hashing time for unknown and passwordless legacy
+        # accounts so login failures stay generic in message and timing.
+        hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=b"artifex-dummy-salt",
+            n=_PASSWORD_SCRYPT_N,
+            r=_PASSWORD_SCRYPT_R,
+            p=_PASSWORD_SCRYPT_P,
+            dklen=_PASSWORD_SCRYPT_DKLEN,
+            maxmem=64 * 1024 * 1024,
+        )
+        return False
+    try:
+        scheme, n, r, p, salt_b64, hash_b64 = encoded_hash.split("$", 5)
+        n, r, p = int(n), int(r), int(p)
+        if scheme != "scrypt" or not (1024 <= n <= 262144 and n & (n - 1) == 0):
+            return False
+        if not (1 <= r <= 32 and 1 <= p <= 16):
+            return False
+        salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
+        expected = base64.urlsafe_b64decode(hash_b64.encode("ascii"))
+        if not (8 <= len(salt) <= 64 and 16 <= len(expected) <= 128):
+            return False
+        derived = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=n,
+            r=r,
+            p=p,
+            dklen=len(expected),
+            maxmem=256 * 1024 * 1024,
+        )
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return hmac.compare_digest(derived, expected)
+
+
+def issue_client_session(conn, client_email: str):
+    """Create a client session and return (plaintext token, expiry) once."""
+    token = "artifex_client_" + secrets.token_urlsafe(32)
+    created_at = _now()
+    expires_at = created_at + CLIENT_SESSION_TTL_SECONDS
+    conn.execute(
+        """
+        INSERT INTO client_sessions
+            (session_id, client_email, token_hash, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (uuid.uuid4().hex, client_email, hash_token(token), created_at, expires_at),
+    )
+    return token, expires_at
+
+
+def authenticate_client(conn, request: Request):
+    """Require a valid, unexpired human/client Bearer session token.
+
+    Agent tokens and the operator key are different credential types and do
+    not authenticate here. Returns the authenticated client's public profile
+    fields plus the internal session ID for logout/password-change handling.
+    """
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(status_code=401, detail="Missing Bearer client token.")
+    row = conn.execute(
+        """
+        SELECT s.session_id, s.client_email, s.expires_at, s.revoked_at, c.name
+        FROM client_sessions s
+        JOIN clients c ON lower(c.client_email) = lower(s.client_email)
+        WHERE s.token_hash = ?
+        """,
+        (hash_token(token.strip()),),
+    ).fetchone()
+    if row is None or row[3] is not None or float(row[2]) <= _now():
+        raise HTTPException(
+            status_code=401, detail="Invalid, expired, or revoked client token."
+        )
+    session_id, client_email, expires_at, _, name = row
+    conn.execute(
+        "UPDATE client_sessions SET last_used_at = ? WHERE session_id = ?",
+        (_now(), session_id),
+    )
+    return {
+        "session_id": session_id,
+        "client_email": normalize_client_email(client_email),
+        "name": name,
+        "expires_at": float(expires_at),
+    }
 
 
 def require_operator(request: Request):
@@ -571,14 +729,90 @@ class TestCreditIssue(BaseModel):
     amount_minor: int = Field(gt=0)
     idempotency_key: str | None = None
 
+def validate_client_email(value: str) -> str:
+    value = normalize_client_email(value)
+    if len(value) > 254 or not re.fullmatch(
+        r"[^@\s]+@[^@\s]+\.[^@\s]+", value
+    ):
+        raise ValueError("client_email must be a valid email address")
+    return value
+
+
+def validate_client_name(value: str) -> str:
+    value = value.strip()
+    if not value or len(value) > 128:
+        raise ValueError("name must be 1-128 characters")
+    return value
+
+
+def validate_client_password(value: str) -> str:
+    if len(value) < 12 or len(value) > 256:
+        raise ValueError("password must be 12-256 characters")
+    return value
+
+
 class ClientRegister(BaseModel):
     client_email: str
     name: str
+    password: str
+
+    @field_validator("client_email")
+    @classmethod
+    def email_must_be_valid(cls, value: str) -> str:
+        return validate_client_email(value)
+
+    @field_validator("name")
+    @classmethod
+    def name_must_be_present(cls, value: str) -> str:
+        return validate_client_name(value)
+
+    @field_validator("password")
+    @classmethod
+    def password_must_be_long_enough(cls, value: str) -> str:
+        return validate_client_password(value)
+
+
+class ClientLogin(BaseModel):
+    client_email: str
+    password: str
+
+    @field_validator("client_email")
+    @classmethod
+    def email_must_be_valid(cls, value: str) -> str:
+        return validate_client_email(value)
+
+
+class ClientProfileUpdate(BaseModel):
+    name: str
+
+    @field_validator("name")
+    @classmethod
+    def name_must_be_present(cls, value: str) -> str:
+        return validate_client_name(value)
+
+
+class ClientPasswordChange(BaseModel):
+    current_password: str
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def password_must_be_long_enough(cls, value: str) -> str:
+        return validate_client_password(value)
+
 
 class EscrowCreate(BaseModel):
-    client_email: str
+    # Deprecated compatibility field: when supplied it must match the
+    # authenticated client. The server always derives the owner from the
+    # client session token, never from this body value.
+    client_email: str | None = None
     agent_id: str
     amount: float
+
+    @field_validator("client_email")
+    @classmethod
+    def email_must_be_valid(cls, value: str | None) -> str | None:
+        return validate_client_email(value) if value is not None else None
 
 class DeliverableSubmission(BaseModel):
     contract_id: str
@@ -683,7 +917,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.3.0",
+        "version": "3.4.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -874,43 +1108,218 @@ def issue_test_credits(data: TestCreditIssue, request: Request,
 
 @app.post("/client/register")
 def register_client(data: ClientRegister):
-    # Client identity/authentication is a later phase; until then at least
-    # never silently overwrite an existing client record.
+    """Register a human/client account with a salted scrypt password hash.
+
+    Email addresses are normalized to lowercase. An existing account —
+    including a passwordless legacy/test client — conflicts and is never
+    silently claimed or overwritten.
+    """
+    password_hash = hash_client_password(data.password)
+    created_at = _now()
     with get_db_connection() as conn:
         begin_write(conn, [f"client:{data.client_email}"])
         existing = conn.execute(
-            "SELECT client_email FROM clients WHERE client_email = ?",
+            "SELECT client_email FROM clients WHERE lower(client_email) = ?",
             (data.client_email,),
         ).fetchone()
         if existing is not None:
             raise HTTPException(status_code=409, detail="Client already registered.")
         conn.execute(
-            "INSERT INTO clients (client_email, name) VALUES (?, ?)",
-            (data.client_email, data.name),
+            """
+            INSERT INTO clients
+                (client_email, name, password_hash, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (data.client_email, data.name, password_hash, created_at, created_at),
         )
         conn.commit()
-    return {"status": "success", "client_email": data.client_email}
+    return {
+        "status": "success",
+        "client_email": data.client_email,
+        "name": data.name,
+    }
+
+
+@app.post("/client/login")
+def login_client(data: ClientLogin):
+    """Log in and issue an expiring client session token exactly once.
+
+    Unknown email, wrong password, and passwordless legacy clients all get
+    the same generic failure. Only the session token hash is stored.
+    """
+    with get_db_connection() as conn:
+        begin_write(conn, [f"client:{data.client_email}"])
+        row = conn.execute(
+            """
+            SELECT client_email, name, password_hash FROM clients
+            WHERE lower(client_email) = ?
+            """,
+            (data.client_email,),
+        ).fetchone()
+        password_hash = row[2] if row is not None else None
+        if not verify_client_password(data.password, password_hash):
+            raise HTTPException(
+                status_code=401, detail="Invalid email or password."
+            )
+        client_email = normalize_client_email(row[0])
+        token, expires_at = issue_client_session(conn, client_email)
+        conn.commit()
+    return {
+        "status": "success",
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_at": expires_at,
+        "client_email": client_email,
+        "name": row[1],
+        "token_notice": (
+            "Save this token securely. It is shown once; only its hash is stored."
+        ),
+    }
+
+
+@app.post("/client/logout")
+def logout_client(request: Request,
+                  authorization=Depends(client_bearer_token)):
+    """Revoke the presented client session token."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        conn.execute(
+            "UPDATE client_sessions SET revoked_at = ? "
+            "WHERE session_id = ? AND revoked_at IS NULL",
+            (_now(), client["session_id"]),
+        )
+        conn.commit()
+    return {"status": "success", "client_email": client["client_email"]}
+
+
+@app.get("/client/profile")
+def get_client_profile(request: Request,
+                       authorization=Depends(client_bearer_token)):
+    """Return only the authenticated client's own profile."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        conn.commit()
+    return {
+        "status": "success",
+        "client_email": client["client_email"],
+        "name": client["name"],
+    }
+
+
+@app.put("/client/profile")
+def update_client_profile(data: ClientProfileUpdate, request: Request,
+                          authorization=Depends(client_bearer_token)):
+    """Update only the authenticated client's own display name."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        begin_write(conn, [f"client:{client['client_email']}"])
+        conn.execute(
+            "UPDATE clients SET name = ?, updated_at = ? "
+            "WHERE lower(client_email) = ?",
+            (data.name, _now(), client["client_email"]),
+        )
+        conn.commit()
+    return {
+        "status": "success",
+        "client_email": client["client_email"],
+        "name": data.name,
+    }
+
+
+@app.post("/client/password")
+def change_client_password(data: ClientPasswordChange, request: Request,
+                           authorization=Depends(client_bearer_token)):
+    """Change password and revoke the client's other sessions."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        begin_write(conn, [f"client:{client['client_email']}"])
+        row = conn.execute(
+            "SELECT password_hash FROM clients WHERE lower(client_email) = ?",
+            (client["client_email"],),
+        ).fetchone()
+        if row is None or not verify_client_password(
+            data.current_password, row[0]
+        ):
+            raise HTTPException(
+                status_code=401, detail="Invalid email or password."
+            )
+        conn.execute(
+            "UPDATE clients SET password_hash = ?, updated_at = ? "
+            "WHERE lower(client_email) = ?",
+            (
+                hash_client_password(data.new_password),
+                _now(),
+                client["client_email"],
+            ),
+        )
+        conn.execute(
+            "UPDATE client_sessions SET revoked_at = ? "
+            "WHERE lower(client_email) = ? AND session_id <> ? "
+            "AND revoked_at IS NULL",
+            (_now(), client["client_email"], client["session_id"]),
+        )
+        conn.commit()
+    return {"status": "success", "client_email": client["client_email"]}
+
+
+@app.get("/client/escrows")
+def list_client_escrows(request: Request,
+                        authorization=Depends(client_bearer_token)):
+    """List only escrows owned by the authenticated client."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        rows = conn.execute(
+            """
+            SELECT contract_id, client_email, agent_id, amount, amount_minor,
+                   status, created_at
+            FROM escrows
+            WHERE lower(client_email) = ?
+            ORDER BY created_at DESC, contract_id DESC
+            """,
+            (client["client_email"],),
+        ).fetchall()
+        conn.commit()
+    escrows = []
+    for contract_id, client_email, agent_id, amount, amount_minor, status, created_at in rows:
+        if amount_minor is None:
+            amount_minor = int(
+                (Decimal(str(amount)) * 100).to_integral_value()
+            )
+        escrows.append({
+            "contract_id": contract_id,
+            "client_email": normalize_client_email(client_email),
+            "agent_id": agent_id,
+            "amount": int(amount_minor) / 100.0,
+            "amount_minor": int(amount_minor),
+            "status": status,
+            "created_at": float(created_at) if created_at is not None else None,
+            "ledger": "test credits only, not real funds",
+        })
+    return {"status": "success", "escrows": escrows}
 
 
 # --- API Endpoints: Escrow & Validation Logic ---
 @app.post("/escrow/create")
-def create_escrow(data: EscrowCreate):
-    """Create a test-credit escrow (unauthenticated prototype).
+def create_escrow(data: EscrowCreate, request: Request,
+                  authorization=Depends(client_bearer_token)):
+    """Create a test-credit escrow for the authenticated client.
 
-    There is no client authentication on this route until Phase 2 client
-    identity exists, and verified funding is not implemented. This records
-    an unfunded test-credit obligation (offset to a clearly named system
-    account), not real money held. Release is operator-gated until client
-    authentication and approval exist.
+    Client authentication is required and the escrow owner is derived from
+    the session token. A deprecated body client_email may be omitted; when
+    supplied it must match the authenticated client. Verified funding is
+    not implemented: this records an unfunded test-credit obligation
+    (offset to a clearly named system account), not real money held.
+    Release remains operator-gated until client approval exists.
     """
-    amount_minor = amount_to_minor(data.amount)
     with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        if data.client_email is not None and data.client_email != client["client_email"]:
+            raise HTTPException(
+                status_code=403,
+                detail="client_email does not match the authenticated client.",
+            )
+        amount_minor = amount_to_minor(data.amount)
         begin_write(conn, [agent_account(data.agent_id)])
-        client = conn.execute(
-            "SELECT client_email FROM clients WHERE client_email = ?", (data.client_email,)
-        ).fetchone()
-        if not client:
-            raise HTTPException(status_code=404, detail=f"Client '{data.client_email}' is not registered. Please register first.")
 
         agent = conn.execute(
             "SELECT currency FROM agents WHERE agent_id = ?", (data.agent_id,)
@@ -937,11 +1346,13 @@ def create_escrow(data: EscrowCreate):
                 (contract_id, client_email, agent_id, amount, amount_minor,
                  status, created_at, ledger_transaction_id)
             VALUES (?, ?, ?, ?, ?, 'FUNDED_ESCROW', ?, ?)
-        """, (contract_id, data.client_email, data.agent_id, amount_minor / 100.0,
-              amount_minor, time.time(), result["transaction_id"]))
+        """, (contract_id, client["client_email"], data.agent_id,
+              amount_minor / 100.0, amount_minor, time.time(),
+              result["transaction_id"]))
         conn.commit()
 
     return {"status": "success", "contract_id": contract_id,
+            "client_email": client["client_email"],
             "message": "Test-credit escrow created. No real funds are held.",
             "amount": amount_minor / 100.0, "amount_minor": amount_minor}
 
@@ -958,7 +1369,7 @@ def vault_fee_minor(amount_minor: int) -> int:
 @app.post("/escrow/release")
 def release_escrow(contract_id: str, request: Request,
                    x_operator_key=Depends(operator_key)):
-    """Operator-gated release until client identity/approval exists.
+    """Operator-gated release until client approval exists.
 
     Posts balanced ledger entries: escrow out, agent net in, vault fee in.
     Test credits only; no real money moves.
@@ -1205,7 +1616,7 @@ def client_portal():
         <style>
             body { background-color: #040404; color: #fff; font-family: 'Inter', sans-serif; padding: 2rem; max-width: 600px; margin: auto; }
             h1 { color: #f5d487; margin-bottom: 1.5rem; }
-            form { display: flex; flex-direction: column; gap: 1rem; background: #111; padding: 2rem; border-radius: 8px; border: 1px solid rgba(185,150,84,0.3); }
+            form { display: flex; flex-direction: column; gap: 1rem; background: #111; padding: 2rem; border-radius: 8px; border: 1px solid rgba(185,150,84,0.3); margin-bottom: 1rem; }
             input, button { padding: 0.75rem; border-radius: 4px; border: 1px solid #333; background: #040404; color: #fff; }
             button { background: linear-gradient(135deg, #f5d487 0%, #b99654 100%); color: #040404; font-weight: bold; cursor: pointer; border: none; }
             a { color: #f5d487; display: inline-block; margin-bottom: 1rem; text-decoration: none; }
@@ -1214,45 +1625,99 @@ def client_portal():
     </head>
     <body>
         <a href="/">&larr; Back to Home</a>
-        <h1>Client Portal & Escrow Creation</h1>
+        <h1>Client Portal</h1>
+        <p>Human/client accounts use test credits only. No real funds are held.</p>
+
+        <form id="registerForm">
+            <h2>Create account</h2>
+            <label>Display name:</label>
+            <input type="text" id="register_name" autocomplete="name" required>
+            <label>Email:</label>
+            <input type="email" id="register_email" autocomplete="email" required>
+            <label>Password (at least 12 characters):</label>
+            <input type="password" id="register_password" autocomplete="new-password" minlength="12" required>
+            <button type="submit">Register</button>
+        </form>
+
+        <form id="loginForm">
+            <h2>Log in</h2>
+            <label>Email:</label>
+            <input type="email" id="login_email" autocomplete="email" required>
+            <label>Password:</label>
+            <input type="password" id="login_password" autocomplete="current-password" required>
+            <button type="submit">Log in</button>
+            <button type="button" id="logoutButton">Log out</button>
+        </form>
+
         <form id="escrowForm">
-            <label>Client Email:</label>
-            <input type="email" id="client_email" placeholder="client@domain.com" required>
+            <h2>Create test-credit escrow</h2>
             <label>Agent ID:</label>
             <input type="text" id="agent_id" placeholder="agent-node-01" required>
             <label>Escrow Amount ($):</label>
-            <input type="number" step="0.01" id="amount" placeholder="100.00" required>
-            <button type="submit">Create Secured Escrow Contract</button>
+            <input type="number" step="0.01" min="0.01" id="amount" placeholder="100.00" required>
+            <button type="submit">Create Test-Credit Escrow</button>
         </form>
         <div id="result"></div>
 
         <script>
+            // Keep the session token in memory only for this page view.
+            let clientToken = null;
+            const resDiv = document.getElementById('result');
+            function show(message) {
+                resDiv.style.display = 'block';
+                resDiv.textContent = message;
+            }
+            async function postJson(path, data, authenticated) {
+                const headers = { 'Content-Type': 'application/json' };
+                if (authenticated) {
+                    if (!clientToken) throw new Error('Log in first.');
+                    headers['Authorization'] = 'Bearer ' + clientToken;
+                }
+                const response = await fetch(path, {
+                    method: 'POST', headers: headers, body: JSON.stringify(data)
+                });
+                const json = await response.json();
+                if (!response.ok) throw new Error(json.detail || 'Request failed.');
+                return json;
+            }
+            document.getElementById('registerForm').addEventListener('submit', async function(e) {
+                e.preventDefault();
+                try {
+                    const json = await postJson('/client/register', {
+                        name: document.getElementById('register_name').value,
+                        client_email: document.getElementById('register_email').value,
+                        password: document.getElementById('register_password').value
+                    }, false);
+                    show('Account created for ' + json.client_email + '. Log in to continue.');
+                } catch(err) { show('Error: ' + err.message); }
+            });
+            document.getElementById('loginForm').addEventListener('submit', async function(e) {
+                e.preventDefault();
+                try {
+                    const json = await postJson('/client/login', {
+                        client_email: document.getElementById('login_email').value,
+                        password: document.getElementById('login_password').value
+                    }, false);
+                    clientToken = json.access_token;
+                    show('Logged in as ' + json.client_email + '.');
+                } catch(err) { show('Error: ' + err.message); }
+            });
+            document.getElementById('logoutButton').addEventListener('click', async function() {
+                try {
+                    await postJson('/client/logout', {}, true);
+                    clientToken = null;
+                    show('Logged out.');
+                } catch(err) { show('Error: ' + err.message); }
+            });
             document.getElementById('escrowForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
-                const data = {
-                    client_email: document.getElementById('client_email').value,
-                    agent_id: document.getElementById('agent_id').value,
-                    amount: parseFloat(document.getElementById('amount').value)
-                };
-                const resDiv = document.getElementById('result');
-                resDiv.style.display = 'block';
-                resDiv.textContent = 'Processing secure escrow contract...';
-                
                 try {
-                    const response = await fetch('/escrow/create', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(data)
-                    });
-                    const json = await response.json();
-                    if(response.ok) {
-                        resDiv.textContent = `Success! Contract ID: ${json.contract_id} ${json.message}`;
-                    } else {
-                        resDiv.textContent = `Error: ${json.detail}`;
-                    }
-                } catch(err) {
-                    resDiv.textContent = `Network Error: ${err.message}`;
-                }
+                    const json = await postJson('/escrow/create', {
+                        agent_id: document.getElementById('agent_id').value,
+                        amount: parseFloat(document.getElementById('amount').value)
+                    }, true);
+                    show('Success! Contract ID: ' + json.contract_id + ' ' + json.message);
+                } catch(err) { show('Error: ' + err.message); }
             });
         </script>
     </body>
