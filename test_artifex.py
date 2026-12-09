@@ -507,10 +507,21 @@ def test_escrow_release_requires_operator_and_fee_split_balances():
     assert sum(int(r[0]) for r in rows) == 0
 
 
-def test_openapi_declares_key_header_fields_on_protected_routes():
+def test_openapi_declares_security_schemes_on_protected_routes():
     response = client.get("/openapi.json")
     assert response.status_code == 200
-    paths = response.json()["paths"]
+    spec = response.json()
+    paths = spec["paths"]
+
+    schemes = spec["components"]["securitySchemes"]
+    assert schemes["AgentBearerToken"]["type"] == "http"
+    assert schemes["AgentBearerToken"]["scheme"] == "bearer"
+    assert schemes["OperatorKey"] == {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Operator-Key",
+        "description": "Operator key (the ARTIFEX_OPERATOR_KEY value set on the host)",
+    }
 
     operator_routes = [
         ("/operator/agents/{agent_id}/claim-token", "post"),
@@ -518,11 +529,8 @@ def test_openapi_declares_key_header_fields_on_protected_routes():
         ("/escrow/release", "post"),
     ]
     for path, method in operator_routes:
-        parameters = paths[path][method].get("parameters", [])
-        header_names = {
-            p["name"].lower() for p in parameters if p.get("in") == "header"
-        }
-        assert "x-operator-key" in header_names, (path, parameters)
+        operation = paths[path][method]
+        assert operation.get("security") == [{"OperatorKey": []}], (path, operation)
 
     agent_routes = [
         ("/agent/profile", "put"),
@@ -535,10 +543,14 @@ def test_openapi_declares_key_header_fields_on_protected_routes():
         ("/agent/purchase", "post"),
     ]
     for path, method in agent_routes:
-        parameters = paths[path][method].get("parameters", [])
-        authorization = [
-            p for p in parameters
-            if p.get("in") == "header" and p["name"].lower() == "authorization"
-        ]
-        assert authorization, (path, parameters)
-        assert "Bearer" in authorization[0].get("description", "")
+        operation = paths[path][method]
+        assert operation.get("security") == [{"AgentBearerToken": []}], (path, operation)
+
+    # Escrow creation is intentionally unauthenticated until Phase 2 client
+    # identity exists, and the spec must label it that way.
+    escrow_create = paths["/escrow/create"]["post"]
+    assert not escrow_create.get("security")
+    description = escrow_create.get("description", "")
+    assert "no client authentication" in description
+    assert "Phase 2" in description
+    assert "test-credit" in description
