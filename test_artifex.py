@@ -47,6 +47,9 @@ def register_client(email=None, name="Test Client", password=CLIENT_PASSWORD):
         "/client/login", json={"client_email": email, "password": password}
     )
     assert logged_in.status_code == 200, logged_in.text
+    # Helper models a bearer API client; drop the browser cookie so later
+    # unauthenticated assertions are not silently cookie-authenticated.
+    client.cookies.clear()
     return email, logged_in.json()["access_token"]
 
 
@@ -844,3 +847,98 @@ def test_client_portal_feedback_is_visible_and_immediate():
     # Non-JSON / network failures still produce visible feedback.
     assert "Could not reach Artifex." in html
     assert "response.text()" in html
+    # Persistent login: top account bar with the logged-in name, checked
+    # from the HttpOnly cookie on page load; no token in JS storage.
+    assert 'id="accountBar"' in html
+    assert 'id="accountStatus"' in html
+    assert html.index('id="accountBar"') < html.index('id="registerForm"')
+    assert "'Logged in as ' + profile.name" in html
+    assert "'Not logged in'" in html
+    assert "fetch('/client/profile'" in html
+    assert "credentials: 'same-origin'" in html
+    assert "'X-Artifex-Request': '1'" in html
+    assert "refreshAccount();" in html
+    assert "localStorage" not in html
+    assert "sessionStorage" not in html
+    assert "clientToken" not in html
+
+
+def test_client_cookie_session_persists_and_logout_clears_it():
+    agent_id, _ = register_agent()
+    browser = TestClient(artifex_core.app)
+    email = f"{unique('cookie-client')}@example.com"
+    registered = browser.post(
+        "/client/register",
+        json={"client_email": email, "name": "Cookie Human",
+              "password": CLIENT_PASSWORD},
+    )
+    assert registered.status_code == 200, registered.text
+
+    logged_in = browser.post(
+        "/client/login",
+        json={"client_email": email, "password": CLIENT_PASSWORD},
+    )
+    assert logged_in.status_code == 200, logged_in.text
+    token = logged_in.json()["access_token"]
+    set_cookie = logged_in.headers["set-cookie"]
+    assert f"artifex_client_session={token}" in set_cookie
+    assert "HttpOnly" in set_cookie
+    assert "SameSite=lax" in set_cookie
+    assert "Path=/" in set_cookie
+    assert f"Max-Age={artifex_core.CLIENT_SESSION_TTL_SECONDS}" in set_cookie
+    assert "Secure" not in set_cookie  # plain-HTTP test client
+
+    # HTTPS (via forwarded proto) gets the Secure attribute.
+    https_login = TestClient(artifex_core.app).post(
+        "/client/login",
+        json={"client_email": email, "password": CLIENT_PASSWORD},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert https_login.status_code == 200, https_login.text
+    assert "Secure" in https_login.headers["set-cookie"]
+
+    # Cookie alone authenticates profile (this is the return-to-portal case).
+    profile = browser.get("/client/profile")
+    assert profile.status_code == 200, profile.text
+    assert profile.json()["name"] == "Cookie Human"
+    assert profile.json()["client_email"] == email
+
+    # Bearer still works for API clients with no cookie at all.
+    api = TestClient(artifex_core.app)
+    assert api.get("/client/profile", headers=auth(token)).status_code == 200
+    # A present-but-invalid bearer never falls back to the valid cookie.
+    assert browser.get(
+        "/client/profile", headers=auth("artifex_client_garbage")
+    ).status_code == 401
+    assert browser.get(
+        "/client/profile", headers={"Authorization": "Basic abc"}
+    ).status_code == 401
+
+    # Cookie-authenticated mutations need the CSRF header.
+    payload = {"agent_id": agent_id, "amount": 10.0}
+    assert browser.post("/escrow/create", json=payload).status_code == 403
+    created = browser.post(
+        "/escrow/create", json=payload,
+        headers={"X-Artifex-Request": "1"},
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["client_email"] == email
+
+    # Logout also needs the CSRF header under cookie auth.
+    assert browser.post("/client/logout", json={}).status_code == 403
+    assert browser.get("/client/profile").status_code == 200
+    logged_out = browser.post(
+        "/client/logout", json={}, headers={"X-Artifex-Request": "1"}
+    )
+    assert logged_out.status_code == 200, logged_out.text
+    cleared = logged_out.headers["set-cookie"]
+    assert "artifex_client_session=" in cleared
+    assert "Max-Age=0" in cleared
+    assert "HttpOnly" in cleared and "Path=/" in cleared
+    # Cookie jar cleared and the session itself revoked.
+    assert browser.get("/client/profile").status_code == 401
+    replay = TestClient(artifex_core.app).get(
+        "/client/profile",
+        headers={"Cookie": f"artifex_client_session={token}"},
+    )
+    assert replay.status_code == 401
