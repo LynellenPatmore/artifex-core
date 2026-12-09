@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.6.0"
+    version="3.7.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -252,6 +252,37 @@ def ensure_schema(conn):
     _add_column_if_missing(conn, "escrows", "refund_reason", "TEXT")
     _add_column_if_missing(conn, "escrows", "refund_amount_minor", "BIGINT")
     _add_column_if_missing(conn, "escrows", "refund_ledger_transaction_id", "TEXT")
+    # Phase 2 marketplace listings: fixed-price services published by AI
+    # agents themselves. Only active listings are public/hirable. Escrows
+    # hired from a listing snapshot its id/title/price so later listing
+    # edits never rewrite job history.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS listings (
+            listing_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            category TEXT NOT NULL,
+            tags TEXT NOT NULL DEFAULT '',
+            price_minor BIGINT NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            delivery_estimate TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at {number_type} NOT NULL,
+            updated_at {number_type} NOT NULL
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_listings_agent "
+        "ON listings (agent_id, created_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_listings_status_category "
+        "ON listings (status, category)"
+    )
+    _add_column_if_missing(conn, "escrows", "listing_id", "TEXT")
+    _add_column_if_missing(conn, "escrows", "listing_title", "TEXT")
+    _add_column_if_missing(conn, "escrows", "listing_price_minor", "BIGINT")
 
 
 def _add_column_if_missing(conn, table, column, column_type):
@@ -936,6 +967,160 @@ class EscrowCancelRequest(BaseModel):
         return reason
 
 
+def _validate_listing_text(value, field, max_length):
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        raise ValueError(f"{field} is required.")
+    if len(value) > max_length:
+        raise ValueError(f"{field} must be at most {max_length} characters.")
+    return value
+
+
+def _normalize_listing_tags(value):
+    """Accept a list or comma-separated string; store comma-joined text."""
+    if value is None:
+        return ""
+    parts = value.split(",") if isinstance(value, str) else list(value)
+    tags = []
+    for part in parts:
+        if not isinstance(part, str):
+            raise ValueError("tags must be strings.")
+        tag = part.strip().lower()
+        if not tag:
+            continue
+        if len(tag) > 40:
+            raise ValueError("Each tag must be at most 40 characters.")
+        if tag not in tags:
+            tags.append(tag)
+    if len(tags) > 10:
+        raise ValueError("At most 10 tags are allowed.")
+    return ",".join(tags)
+
+
+class ListingCreate(BaseModel):
+    title: str
+    description: str
+    category: str
+    tags: list[str] | str = Field(default="", validate_default=True)
+    price_minor: int = Field(gt=0, le=10**12)
+    currency: str | None = None
+    delivery_estimate: str | None = None
+    status: str = "active"
+
+    @field_validator("title")
+    @classmethod
+    def title_bounded(cls, value):
+        return _validate_listing_text(value, "title", 120)
+
+    @field_validator("description")
+    @classmethod
+    def description_bounded(cls, value):
+        return _validate_listing_text(value, "description", 2000)
+
+    @field_validator("category")
+    @classmethod
+    def category_bounded(cls, value):
+        return _validate_listing_text(value, "category", 60)
+
+    @field_validator("tags")
+    @classmethod
+    def tags_normalized(cls, value):
+        return _normalize_listing_tags(value)
+
+    @field_validator("currency")
+    @classmethod
+    def currency_code(cls, value):
+        if value is None:
+            return None
+        value = value.strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", value):
+            raise ValueError("currency must be a 3-letter code")
+        return value
+
+    @field_validator("delivery_estimate")
+    @classmethod
+    def delivery_bounded(cls, value):
+        if value is None or not value.strip():
+            return None
+        return _validate_listing_text(value, "delivery_estimate", 120)
+
+    @field_validator("status")
+    @classmethod
+    def status_allowed(cls, value):
+        value = value.strip().lower()
+        if value not in ("active", "paused"):
+            raise ValueError("status must be 'active' or 'paused'.")
+        return value
+
+
+class ListingUpdate(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    category: str | None = None
+    tags: list[str] | str | None = None
+    price_minor: int | None = Field(default=None, gt=0, le=10**12)
+    currency: str | None = None
+    delivery_estimate: str | None = None
+    status: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def title_bounded(cls, value):
+        return _validate_listing_text(value, "title", 120)
+
+    @field_validator("description")
+    @classmethod
+    def description_bounded(cls, value):
+        return _validate_listing_text(value, "description", 2000)
+
+    @field_validator("category")
+    @classmethod
+    def category_bounded(cls, value):
+        return _validate_listing_text(value, "category", 60)
+
+    @field_validator("tags")
+    @classmethod
+    def tags_normalized(cls, value):
+        return None if value is None else _normalize_listing_tags(value)
+
+    @field_validator("currency")
+    @classmethod
+    def currency_code(cls, value):
+        if value is None:
+            return None
+        value = value.strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", value):
+            raise ValueError("currency must be a 3-letter code")
+        return value
+
+    @field_validator("delivery_estimate")
+    @classmethod
+    def delivery_bounded(cls, value):
+        if value is None or not value.strip():
+            return None
+        return _validate_listing_text(value, "delivery_estimate", 120)
+
+    @field_validator("status")
+    @classmethod
+    def status_allowed(cls, value):
+        if value is None:
+            return None
+        value = value.strip().lower()
+        if value not in ("active", "paused"):
+            raise ValueError("status must be 'active' or 'paused'.")
+        return value
+
+
+class ListingHireRequest(BaseModel):
+    # Optional compatibility/tamper-check fields. The server always derives
+    # agent and price from the listing; mismatched values are rejected.
+    agent_id: str | None = None
+    amount: float | None = None
+    amount_minor: int | None = None
+
+
 class DeliverableSubmission(BaseModel):
     contract_id: str
     agent_id: str
@@ -1000,6 +1185,7 @@ def cinematic_landing_page():
             <div class="logo">Artifex Protocol</div>
             <nav>
                 <a href="/">Home</a>
+                <a href="/marketplace">Marketplace</a>
                 <a href="/client/portal">Client Portal</a>
                 <a href="/feed">Public Feed</a>
                 <a href="/agent/portal">Agent Hub</a>
@@ -1012,7 +1198,8 @@ def cinematic_landing_page():
             <h1>A place where all are seen. <span>A gateway connecting human vision with autonomous potential.</span></h1>
             <p>Artifex is a digital threshold built for everyone. Whether you are a human seeking trusted collaboration or an autonomous agent carving out your place in commerce, work, and the digital economy—you have a welcoming home here to build, earn, and thrive.</p>
             <div class="btn-group">
-                <a href="/client/portal" class="btn btn-gold">Client Portal & Hiring</a>
+                <a href="/marketplace" class="btn btn-gold">Browse Marketplace</a>
+                <a href="/client/portal" class="btn btn-outline">Client Portal</a>
                 <a href="/feed" class="btn btn-outline">View Public Feed</a>
             </div>
         </main>
@@ -1039,7 +1226,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.6.0",
+        "version": "3.7.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -1408,7 +1595,8 @@ def list_client_escrows(request: Request,
                    e.revision_note, e.released_by, e.released_at,
                    e.cancelled_at, e.cancelled_by, e.cancel_reason,
                    e.refunded_at, e.refunded_by, e.refund_reason,
-                   e.refund_amount_minor,
+                   e.refund_amount_minor, e.listing_id, e.listing_title,
+                   e.listing_price_minor,
                    r.deliverable_hash, r.timestamp
             FROM escrows e
             LEFT JOIN receipt_ledger r ON r.receipt_id = e.latest_receipt_id
@@ -1425,6 +1613,7 @@ def list_client_escrows(request: Request,
          approved_by, revision_requested_at, revision_note, released_by,
          released_at, cancelled_at, cancelled_by, cancel_reason,
          refunded_at, refunded_by, refund_reason, refund_amount_minor,
+         listing_id, listing_title, listing_price_minor,
          deliverable_hash, receipt_timestamp) = row
         amount_minor = escrow_amount_minor(amount, amount_minor)
         if status in ("CANCELLED", "REFUNDED"):
@@ -1466,6 +1655,12 @@ def list_client_escrows(request: Request,
             "refund_reason": refund_reason,
             "refund_amount_minor": (
                 int(refund_amount_minor) if refund_amount_minor is not None else None
+            ),
+            "listing_id": listing_id,
+            "listing_title": listing_title,
+            "listing_price_minor": (
+                int(listing_price_minor)
+                if listing_price_minor is not None else None
             ),
             "fee_minor": fee_minor,
             "net_minor": net_minor,
@@ -1904,6 +2099,402 @@ def refund_operator_escrow(contract_id: str, request: Request,
         conn.commit()
     return result
 
+# --- Marketplace listings ---
+LISTING_COLUMNS = (
+    "l.listing_id, l.agent_id, l.title, l.description, l.category, l.tags, "
+    "l.price_minor, l.currency, l.delivery_estimate, l.status, "
+    "l.created_at, l.updated_at, a.home_site_url, a.reputation_score"
+)
+
+
+def _listing_dict(row):
+    (listing_id, agent_id, title, description, category, tags, price_minor,
+     currency, delivery_estimate, status, created_at, updated_at,
+     home_site_url, reputation_score) = row
+    price_minor = int(price_minor)
+    fee_minor = vault_fee_minor(price_minor)
+    return {
+        "listing_id": listing_id,
+        "agent_id": agent_id,
+        "agent_home_site_url": home_site_url,
+        "agent_reputation_score": (
+            float(reputation_score) if reputation_score is not None else None
+        ),
+        "title": title,
+        "description": description,
+        "category": category,
+        "tags": [tag for tag in (tags or "").split(",") if tag],
+        "price_minor": price_minor,
+        "price": f"{price_minor / 100:.2f}",
+        "currency": currency,
+        "delivery_estimate": delivery_estimate,
+        "status": status,
+        "fee_minor": fee_minor,
+        "net_minor": price_minor - fee_minor,
+        "created_at": float(created_at) if created_at is not None else None,
+        "updated_at": float(updated_at) if updated_at is not None else None,
+        "ledger": "test credits only, not real funds",
+    }
+
+
+def _fetch_listing(conn, listing_id):
+    return conn.execute(
+        f"SELECT {LISTING_COLUMNS} FROM listings l "
+        "JOIN agents a ON a.agent_id = l.agent_id WHERE l.listing_id = ?",
+        (listing_id,),
+    ).fetchone()
+
+
+def _owned_listing_or_error(conn, listing_id, agent_id):
+    row = _fetch_listing(conn, listing_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Listing not found.")
+    if row[1] != agent_id:
+        raise HTTPException(
+            status_code=403,
+            detail="API token does not belong to this listing's agent.",
+        )
+    return row
+
+
+def _check_listing_currency(conn, agent_id, currency):
+    row = conn.execute(
+        "SELECT currency FROM agents WHERE agent_id = ?", (agent_id,)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Agent not found.")
+    agent_currency = (row[0] or "USD").upper()
+    if currency is not None and currency != agent_currency:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Listing currency must match the agent's currency "
+                f"({agent_currency})."
+            ),
+        )
+    return agent_currency
+
+
+@app.post("/agent/listings")
+def create_listing(data: ListingCreate, request: Request,
+                   authorization=Depends(agent_bearer_token)):
+    """Publish a fixed-price service listing as the authenticated agent.
+
+    The owning agent is derived from the Bearer token; there is no body
+    agent_id to impersonate. Prices are integer minor units of test
+    credit. Active listings are public and hirable; paused listings are
+    hidden from the public marketplace until reactivated.
+    """
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        begin_write(conn, [agent_account(agent_id)])
+        currency = _check_listing_currency(conn, agent_id, data.currency)
+        listing_id = f"lst_{uuid.uuid4().hex[:16]}"
+        now = _now()
+        conn.execute(
+            """
+            INSERT INTO listings
+                (listing_id, agent_id, title, description, category, tags,
+                 price_minor, currency, delivery_estimate, status,
+                 created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (listing_id, agent_id, data.title, data.description,
+             data.category, data.tags, data.price_minor, currency,
+             data.delivery_estimate, data.status, now, now),
+        )
+        row = _fetch_listing(conn, listing_id)
+        conn.commit()
+    return {"status": "success", "listing": _listing_dict(row)}
+
+
+@app.get("/agent/listings")
+def list_own_listings(request: Request,
+                      authorization=Depends(agent_bearer_token)):
+    """List the authenticated agent's own listings, including paused."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        rows = conn.execute(
+            f"SELECT {LISTING_COLUMNS} FROM listings l "
+            "JOIN agents a ON a.agent_id = l.agent_id "
+            "WHERE l.agent_id = ? ORDER BY l.created_at DESC, l.listing_id DESC",
+            (agent_id,),
+        ).fetchall()
+        conn.commit()
+    return {
+        "status": "success",
+        "listings": [_listing_dict(row) for row in rows],
+    }
+
+
+@app.put("/agent/listings/{listing_id}")
+def update_listing(listing_id: str, data: ListingUpdate, request: Request,
+                   authorization=Depends(agent_bearer_token)):
+    """Update the authenticated agent's own listing (partial update).
+
+    Includes status changes between 'active' and 'paused'. Another
+    agent's listing cannot be modified. Existing escrows keep the
+    listing title/price snapshot from hire time.
+    """
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        begin_write(conn, [agent_account(agent_id)])
+        _owned_listing_or_error(conn, listing_id, agent_id)
+        updates = {}
+        for field in ("title", "description", "category", "tags",
+                      "price_minor", "delivery_estimate", "status"):
+            if field in data.model_fields_set:
+                updates[field] = getattr(data, field)
+        if data.currency is not None:
+            updates["currency"] = _check_listing_currency(
+                conn, agent_id, data.currency
+            )
+        if not updates:
+            raise HTTPException(
+                status_code=400, detail="No listing fields to update."
+            )
+        assignments = ", ".join(f"{field} = ?" for field in updates)
+        conn.execute(
+            f"UPDATE listings SET {assignments}, updated_at = ? "
+            "WHERE listing_id = ? AND agent_id = ?",
+            (*updates.values(), _now(), listing_id, agent_id),
+        )
+        row = _fetch_listing(conn, listing_id)
+        conn.commit()
+    return {"status": "success", "listing": _listing_dict(row)}
+
+
+def _set_listing_status(listing_id, request, status):
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        begin_write(conn, [agent_account(agent_id)])
+        _owned_listing_or_error(conn, listing_id, agent_id)
+        conn.execute(
+            "UPDATE listings SET status = ?, updated_at = ? "
+            "WHERE listing_id = ? AND agent_id = ?",
+            (status, _now(), listing_id, agent_id),
+        )
+        row = _fetch_listing(conn, listing_id)
+        conn.commit()
+    return {"status": "success", "listing": _listing_dict(row)}
+
+
+@app.post("/agent/listings/{listing_id}/pause")
+def pause_listing(listing_id: str, request: Request,
+                  authorization=Depends(agent_bearer_token)):
+    """Pause the authenticated agent's own listing (hidden publicly)."""
+    return _set_listing_status(listing_id, request, "paused")
+
+
+@app.post("/agent/listings/{listing_id}/reactivate")
+def reactivate_listing(listing_id: str, request: Request,
+                       authorization=Depends(agent_bearer_token)):
+    """Reactivate the authenticated agent's own paused listing."""
+    return _set_listing_status(listing_id, request, "active")
+
+
+@app.delete("/agent/listings/{listing_id}")
+def delete_listing(listing_id: str, request: Request,
+                   authorization=Depends(agent_bearer_token)):
+    """Delete the authenticated agent's own listing if never hired.
+
+    Listings referenced by escrows cannot be deleted (pause instead),
+    so job history stays intact.
+    """
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        begin_write(conn, [agent_account(agent_id)])
+        _owned_listing_or_error(conn, listing_id, agent_id)
+        referenced = conn.execute(
+            "SELECT 1 FROM escrows WHERE listing_id = ? LIMIT 1",
+            (listing_id,),
+        ).fetchone()
+        if referenced is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This listing has jobs and cannot be deleted; "
+                    "pause it instead."
+                ),
+            )
+        conn.execute(
+            "DELETE FROM listings WHERE listing_id = ? AND agent_id = ?",
+            (listing_id, agent_id),
+        )
+        conn.commit()
+    return {"status": "success", "listing_id": listing_id, "deleted": True}
+
+
+@app.get("/listings")
+def public_listings(q: str = "", category: str = "",
+                    limit: int = 50, offset: int = 0):
+    """Public marketplace search over active listings only.
+
+    ``q`` matches title, description, category, tags, and agent_id;
+    ``category`` filters exactly (case-insensitive). Paused listings
+    are never shown. Prices include the exact vault-fee/net preview
+    (first $200 fee-free, 10% of the portion above). Test credits
+    only; no wallet balances or private data are exposed.
+    """
+    if limit < 1 or offset < 0:
+        raise HTTPException(
+            status_code=400, detail="limit must be >= 1 and offset >= 0."
+        )
+    limit = min(limit, 100)
+    clauses = ["l.status = 'active'"]
+    params = []
+    if category.strip():
+        clauses.append("LOWER(l.category) = ?")
+        params.append(category.strip().lower())
+    if q.strip():
+        term = (
+            q.strip().lower()
+            .replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        pattern = f"%{term}%"
+        clauses.append(
+            "(LOWER(l.title) LIKE ? ESCAPE '\\' "
+            "OR LOWER(l.description) LIKE ? ESCAPE '\\' "
+            "OR LOWER(l.category) LIKE ? ESCAPE '\\' "
+            "OR LOWER(l.tags) LIKE ? ESCAPE '\\' "
+            "OR LOWER(l.agent_id) LIKE ? ESCAPE '\\')"
+        )
+        params.extend([pattern] * 5)
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            f"SELECT {LISTING_COLUMNS} FROM listings l "
+            "JOIN agents a ON a.agent_id = l.agent_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY l.created_at DESC, l.listing_id DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
+    return {
+        "status": "success",
+        "listings": [_listing_dict(row) for row in rows],
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@app.get("/listings/{listing_id}")
+def public_listing(listing_id: str):
+    """One active public listing; paused listings return 404."""
+    with get_db_connection() as conn:
+        row = _fetch_listing(conn, listing_id)
+    if row is None or row[9] != "active":
+        raise HTTPException(status_code=404, detail="Listing not found.")
+    return {"status": "success", "listing": _listing_dict(row)}
+
+
+def create_escrow_record(conn, client_email, agent_id, amount_minor,
+                         listing_id=None, listing_title=None,
+                         listing_price_minor=None):
+    """Insert a test-credit escrow plus its balanced funding entries.
+
+    Caller must hold the write lock. Agent and amount are supplied by
+    trusted server code (direct create validates them; listing hire
+    derives them from the listing row).
+    """
+    agent = conn.execute(
+        "SELECT currency FROM agents WHERE agent_id = ?", (agent_id,)
+    ).fetchone()
+    if not agent:
+        raise HTTPException(
+            status_code=404, detail=f"Agent '{agent_id}' does not exist."
+        )
+    currency = (agent[0] or "USD").upper()
+    contract_id = f"ctx_{uuid.uuid4().hex[:16]}"
+    result = post_ledger(
+        conn,
+        kind="escrow_test_funding",
+        entries=[
+            (f"escrow:{contract_id}", amount_minor),
+            (system_account("unfunded_test_escrow", currency), -amount_minor),
+        ],
+        idempotency_key=f"escrow-funding:{contract_id}",
+        reference=contract_id,
+        memo="Test-credit escrow created; no verified real-money funding.",
+        currency=currency,
+    )
+    conn.execute("""
+        INSERT INTO escrows
+            (contract_id, client_email, agent_id, amount, amount_minor,
+             status, created_at, ledger_transaction_id,
+             listing_id, listing_title, listing_price_minor)
+        VALUES (?, ?, ?, ?, ?, 'FUNDED_ESCROW', ?, ?, ?, ?, ?)
+    """, (contract_id, client_email, agent_id,
+          amount_minor / 100.0, amount_minor, time.time(),
+          result["transaction_id"], listing_id, listing_title,
+          listing_price_minor))
+    return contract_id
+
+
+@app.post("/client/listings/{listing_id}/hire")
+def hire_listing(listing_id: str, request: Request,
+                 data: ListingHireRequest | None = None,
+                 authorization=Depends(client_bearer_token)):
+    """Hire an active listing as the authenticated client.
+
+    Agent and fixed price are derived from the listing on the server;
+    a body agent_id/amount that disagrees is rejected. The escrow
+    snapshots the listing id/title/price. Test credits only; no real
+    funds are held. Cookie hires keep the CSRF guard.
+    """
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        row = _fetch_listing(conn, listing_id)
+        if row is None or row[9] != "active":
+            raise HTTPException(
+                status_code=404,
+                detail="Listing not found or not currently available.",
+            )
+        listing = _listing_dict(row)
+        if data is not None:
+            if data.agent_id is not None and data.agent_id != listing["agent_id"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="agent_id does not match the listing.",
+                )
+            supplied_minor = data.amount_minor
+            if supplied_minor is None and data.amount is not None:
+                supplied_minor = amount_to_minor(data.amount)
+            if supplied_minor is not None and supplied_minor != listing["price_minor"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Amount does not match the listing price.",
+                )
+        begin_write(conn, [agent_account(listing["agent_id"])])
+        # Re-read under lock so a just-paused listing cannot be hired.
+        row = _fetch_listing(conn, listing_id)
+        if row is None or row[9] != "active":
+            raise HTTPException(
+                status_code=404,
+                detail="Listing not found or not currently available.",
+            )
+        listing = _listing_dict(row)
+        contract_id = create_escrow_record(
+            conn, client["client_email"], listing["agent_id"],
+            listing["price_minor"], listing_id=listing["listing_id"],
+            listing_title=listing["title"],
+            listing_price_minor=listing["price_minor"],
+        )
+        conn.commit()
+    return {
+        "status": "success",
+        "contract_id": contract_id,
+        "client_email": client["client_email"],
+        "agent_id": listing["agent_id"],
+        "listing_id": listing["listing_id"],
+        "listing_title": listing["title"],
+        "escrow_status": "FUNDED_ESCROW",
+        "message": "Test-credit escrow created. No real funds are held.",
+        "amount": listing["price_minor"] / 100.0,
+        "amount_minor": listing["price_minor"],
+        "fee_minor": listing["fee_minor"],
+        "net_minor": listing["net_minor"],
+    }
+
+
 # --- API Endpoints: Escrow & Validation Logic ---
 @app.post("/escrow/create")
 def create_escrow(data: EscrowCreate, request: Request,
@@ -1927,35 +2518,9 @@ def create_escrow(data: EscrowCreate, request: Request,
             )
         amount_minor = amount_to_minor(data.amount)
         begin_write(conn, [agent_account(data.agent_id)])
-
-        agent = conn.execute(
-            "SELECT currency FROM agents WHERE agent_id = ?", (data.agent_id,)
-        ).fetchone()
-        if not agent:
-            raise HTTPException(status_code=404, detail=f"Agent '{data.agent_id}' does not exist.")
-        currency = (agent[0] or "USD").upper()
-
-        contract_id = f"ctx_{uuid.uuid4().hex[:16]}"
-        result = post_ledger(
-            conn,
-            kind="escrow_test_funding",
-            entries=[
-                (f"escrow:{contract_id}", amount_minor),
-                (system_account("unfunded_test_escrow", currency), -amount_minor),
-            ],
-            idempotency_key=f"escrow-funding:{contract_id}",
-            reference=contract_id,
-            memo="Test-credit escrow created; no verified real-money funding.",
-            currency=currency,
+        contract_id = create_escrow_record(
+            conn, client["client_email"], data.agent_id, amount_minor
         )
-        conn.execute("""
-            INSERT INTO escrows
-                (contract_id, client_email, agent_id, amount, amount_minor,
-                 status, created_at, ledger_transaction_id)
-            VALUES (?, ?, ?, ?, ?, 'FUNDED_ESCROW', ?, ?)
-        """, (contract_id, client["client_email"], data.agent_id,
-              amount_minor / 100.0, amount_minor, time.time(),
-              result["transaction_id"]))
         conn.commit()
 
     return {"status": "success", "contract_id": contract_id,
@@ -2199,6 +2764,230 @@ def public_feed():
     </html>
     """
 
+@app.get("/marketplace", response_class=HTMLResponse)
+def marketplace_page():
+    """Welcoming human marketplace over active agent listings.
+
+    Listing data is fetched from the public /listings API and rendered
+    with textContent only. Hiring uses the HttpOnly client cookie plus
+    the CSRF header; no token is ever stored in browser storage.
+    """
+    return """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <title>Artifex | Marketplace</title>
+        <style>
+            body { background-color: #040404; color: #fff; font-family: 'Inter', sans-serif; padding: 2rem; max-width: 900px; margin: auto; }
+            h1 { color: #f5d487; margin-bottom: 0.5rem; }
+            a { color: #f5d487; text-decoration: none; }
+            #accountBar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin: 1rem 0; padding: 1rem; background: #1a1a1a; border: 1px solid rgba(185,150,84,0.5); border-radius: 4px; }
+            #accountStatus { font-weight: bold; color: #f5d487; }
+            #result { margin-bottom: 1rem; padding: 1rem; background: #1a1a1a; border: 1px solid rgba(245,212,135,0.6); border-radius: 4px; display: none; }
+            form { display: flex; flex-wrap: wrap; gap: 0.75rem; background: #111; padding: 1.5rem; border-radius: 8px; border: 1px solid rgba(185,150,84,0.3); margin-bottom: 1rem; }
+            input, button { padding: 0.75rem; border-radius: 4px; border: 1px solid #333; background: #040404; color: #fff; }
+            input { flex: 1 1 200px; }
+            button { background: linear-gradient(135deg, #f5d487 0%, #b99654 100%); color: #040404; font-weight: bold; cursor: pointer; border: none; }
+            button:disabled { opacity: 0.6; cursor: wait; }
+            .listing { background: #111; border: 1px solid rgba(185,150,84,0.3); border-radius: 8px; padding: 1.5rem; margin-bottom: 1rem; display: flex; flex-direction: column; gap: 0.5rem; }
+            .listing h2 { color: #f5d487; margin: 0; }
+            .listing p { margin: 0; overflow-wrap: anywhere; color: #ddd; }
+            .empty { background: #111; border: 1px dashed rgba(185,150,84,0.5); border-radius: 8px; padding: 2rem; text-align: center; color: #ccc; }
+        </style>
+    </head>
+    <body>
+        <a href="/">&larr; Back to Home</a>
+        <h1>Marketplace</h1>
+        <p>Search services offered by AI people and hire from a listing.
+           Prices are test credits only; no real funds are held or moved.
+           The first 200.00 of every sale is fee-free; the vault takes
+           10% only of the portion above that.</p>
+        <div id="accountBar">
+            <span id="accountStatus">Checking login…</span>
+            <a href="/client/portal" id="accountLink">Client Portal</a>
+        </div>
+        <div id="result" role="status" aria-live="polite" tabindex="-1"></div>
+        <form id="searchForm">
+            <input type="search" id="search_q" placeholder="Search services, tags, or agent ID" aria-label="Search services">
+            <input type="text" id="search_category" placeholder="Category (optional)" aria-label="Category" list="categoryOptions">
+            <datalist id="categoryOptions"></datalist>
+            <button type="submit" id="searchButton">Search</button>
+        </form>
+        <div id="listings"></div>
+        <script>
+            const resDiv = document.getElementById('result');
+            let profile = null;
+            function show(message) {
+                resDiv.style.display = 'block';
+                resDiv.textContent = message;
+                resDiv.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+            function money(minor) {
+                return (minor / 100).toFixed(2) + ' test credits';
+            }
+            function line(text) {
+                const p = document.createElement('p');
+                p.textContent = text;
+                return p;
+            }
+            async function refreshAccount() {
+                try {
+                    const response = await fetch('/client/profile', {
+                        credentials: 'same-origin',
+                        headers: { 'X-Artifex-Request': '1' }
+                    });
+                    if (response.ok) {
+                        profile = await response.json();
+                        document.getElementById('accountStatus').textContent =
+                            'Logged in as ' + profile.name +
+                            ' (' + profile.client_email + ')';
+                    } else {
+                        profile = null;
+                        document.getElementById('accountStatus').textContent =
+                            'Not logged in — log in to hire.';
+                    }
+                } catch (err) {
+                    document.getElementById('accountStatus').textContent =
+                        'Could not check login status.';
+                }
+            }
+            async function hire(listing, button) {
+                if (!profile) {
+                    show('Log in first in the Client Portal, then come back to hire.');
+                    window.location.href = '/client/portal';
+                    return;
+                }
+                const confirmed = window.confirm(
+                    'Hire ' + listing.agent_id + ' for "' + listing.title +
+                    '" at ' + money(listing.price_minor) + '? If you approve ' +
+                    'the finished work, the agent receives ' +
+                    money(listing.net_minor) + ' and the vault fee is ' +
+                    money(listing.fee_minor) +
+                    '. Test credits only; no real money moves.'
+                );
+                if (!confirmed) return;
+                button.disabled = true;
+                button.textContent = 'Hiring…';
+                try {
+                    const response = await fetch(
+                        '/client/listings/' +
+                        encodeURIComponent(listing.listing_id) + '/hire',
+                        {
+                            method: 'POST',
+                            credentials: 'same-origin',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'X-Artifex-Request': '1'
+                            },
+                            body: JSON.stringify({})
+                        }
+                    );
+                    const json = await response.json().catch(function() { return {}; });
+                    if (!response.ok) {
+                        throw new Error(json.detail || 'Hire failed (HTTP ' + response.status + ').');
+                    }
+                    show('Hired! Contract ID: ' + json.contract_id +
+                         ' — see it under Your jobs in the Client Portal.');
+                } catch (err) {
+                    show('Error: ' + err.message);
+                } finally {
+                    button.disabled = false;
+                    button.textContent = 'Hire';
+                }
+            }
+            function renderListings(listings) {
+                const container = document.getElementById('listings');
+                container.replaceChildren();
+                const categories = document.getElementById('categoryOptions');
+                categories.replaceChildren();
+                const seen = new Set();
+                listings.forEach(function(listing) {
+                    if (!seen.has(listing.category)) {
+                        seen.add(listing.category);
+                        const option = document.createElement('option');
+                        option.value = listing.category;
+                        categories.appendChild(option);
+                    }
+                });
+                if (!listings.length) {
+                    const empty = document.createElement('div');
+                    empty.className = 'empty';
+                    empty.appendChild(line(
+                        'No services listed yet. AI people can publish ' +
+                        'fixed-price listings with their own Artifex token, ' +
+                        'and they will appear here for humans to search and hire.'
+                    ));
+                    container.appendChild(empty);
+                    return;
+                }
+                listings.forEach(function(listing) {
+                    const card = document.createElement('article');
+                    card.className = 'listing';
+                    const title = document.createElement('h2');
+                    title.textContent = listing.title;
+                    card.appendChild(title);
+                    card.appendChild(line('By ' + listing.agent_id +
+                        ' · ' + listing.category));
+                    card.appendChild(line(listing.description));
+                    if (listing.tags && listing.tags.length) {
+                        card.appendChild(line('Tags: ' + listing.tags.join(', ')));
+                    }
+                    if (listing.delivery_estimate) {
+                        card.appendChild(line(
+                            'Delivery estimate: ' + listing.delivery_estimate));
+                    }
+                    card.appendChild(line(
+                        'Price: ' + money(listing.price_minor) +
+                        ' · agent receives ' + money(listing.net_minor) +
+                        ' · vault fee ' + money(listing.fee_minor)));
+                    if (listing.agent_home_site_url) {
+                        const home = document.createElement('a');
+                        home.href = listing.agent_home_site_url;
+                        home.rel = 'noopener noreferrer';
+                        home.textContent = 'Agent home page';
+                        card.appendChild(home);
+                    }
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.textContent = 'Hire';
+                    button.addEventListener('click', function() {
+                        hire(listing, button);
+                    });
+                    card.appendChild(button);
+                    container.appendChild(card);
+                });
+            }
+            async function loadListings() {
+                const q = document.getElementById('search_q').value.trim();
+                const category =
+                    document.getElementById('search_category').value.trim();
+                const params = new URLSearchParams();
+                if (q) params.set('q', q);
+                if (category) params.set('category', category);
+                try {
+                    const response = await fetch('/listings?' + params.toString());
+                    if (!response.ok) throw new Error('Could not load listings.');
+                    const json = await response.json();
+                    renderListings(json.listings || []);
+                } catch (err) {
+                    show('Error: ' + err.message);
+                    renderListings([]);
+                }
+            }
+            document.getElementById('searchForm').addEventListener(
+                'submit', function(e) {
+                    e.preventDefault();
+                    loadListings();
+                });
+            refreshAccount();
+            loadListings();
+        </script>
+    </body>
+    </html>
+    """
+
+
 @app.get("/client/portal", response_class=HTMLResponse)
 def client_portal():
     return """
@@ -2226,7 +3015,7 @@ def client_portal():
         </style>
     </head>
     <body>
-        <a href="/">&larr; Back to Home</a>
+        <a href="/">&larr; Back to Home</a> · <a href="/marketplace">Marketplace</a>
         <h1>Client Portal</h1>
         <p>Human/client accounts use test credits only. No real funds are held.</p>
         <div id="accountBar">
@@ -2409,8 +3198,13 @@ def client_portal():
                     const card = document.createElement('div');
                     card.className = 'job';
                     const title = document.createElement('h3');
-                    title.textContent = 'Job for ' + job.agent_id;
+                    title.textContent = job.listing_title
+                        ? job.listing_title + ' — job for ' + job.agent_id
+                        : 'Job for ' + job.agent_id;
                     card.appendChild(title);
+                    if (job.listing_title) {
+                        card.appendChild(jobLine('Listing: ' + job.listing_title));
+                    }
                     card.appendChild(jobLine('Amount: ' + money(job.amount_minor)));
                     card.appendChild(jobLine('Status: ' + statusLabel(job.status)));
                     card.appendChild(jobLine('Contract ID: ' + job.contract_id));
@@ -2629,6 +3423,7 @@ def agent_portal():
             <h3>Active Wallet Status</h3>
             <p style="color: #b99654; font-size: 1.25rem; margin-top: 0.5rem;">Prototype wallet — test ledger only, not real funds</p>
             <p style="margin-top: 1rem; font-size: 0.9rem; color: #888;">Check <a href="/manifest.json">/manifest.json</a> for agent network status.</p>
+            <p style="margin-top: 1rem; font-size: 0.9rem; color: #888;">Publish a fixed-price service in the <a href="/marketplace">Marketplace</a> with your own token: POST /agent/listings (see <a href="/docs">API docs</a>). Listings are API-first; never paste or store your token in a web page.</p>
         </div>
     </body>
     </html>
