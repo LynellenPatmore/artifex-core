@@ -807,6 +807,8 @@ def test_openapi_declares_security_schemes_on_protected_routes():
         ("/client/profile", "put"),
         ("/client/password", "post"),
         ("/client/escrows", "get"),
+        ("/client/escrows/{contract_id}/approve", "post"),
+        ("/client/escrows/{contract_id}/request-revision", "post"),
         ("/escrow/create", "post"),
     ]
     for path, method in client_routes:
@@ -942,3 +944,262 @@ def test_client_cookie_session_persists_and_logout_clears_it():
         headers={"Cookie": f"artifex_client_session={token}"},
     )
     assert replay.status_code == 401
+
+
+# --- Phase 2 client approval/revision tests ---
+
+def create_escrow(client_token, agent_id, amount):
+    created = client.post(
+        "/escrow/create",
+        json={"agent_id": agent_id, "amount": amount},
+        headers=auth(client_token),
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["escrow_status"] == "FUNDED_ESCROW"
+    return created.json()["contract_id"]
+
+
+def submit_work(agent_token, agent_id, contract_id, data="the work"):
+    return client.post(
+        "/agent/submit-work",
+        json={"contract_id": contract_id, "agent_id": agent_id,
+              "deliverable_data": data},
+        headers=auth(agent_token),
+    )
+
+
+def own_escrow(client_token, contract_id):
+    listed = client.get("/client/escrows", headers=auth(client_token))
+    assert listed.status_code == 200, listed.text
+    matches = [e for e in listed.json()["escrows"]
+               if e["contract_id"] == contract_id]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def test_client_approval_releases_exact_fee_and_prevents_double_release():
+    agent_id, agent_token = register_agent()
+    _, other_agent_token = register_agent()
+    email, client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, 250.0)
+
+    # Approval/revision require submitted work first.
+    assert client.post(
+        f"/client/escrows/{contract_id}/approve", headers=auth(client_token)
+    ).status_code == 409
+    assert client.post(
+        f"/client/escrows/{contract_id}/request-revision",
+        json={"note": "not yet"}, headers=auth(client_token),
+    ).status_code == 409
+
+    # Only the assigned agent may submit; submission moves the state.
+    wrong_agent = client.post(
+        "/agent/submit-work",
+        json={"contract_id": contract_id, "agent_id": agent_id,
+              "deliverable_data": "wrong agent"},
+        headers=auth(other_agent_token),
+    )
+    assert wrong_agent.status_code == 403
+    submitted = submit_work(agent_token, agent_id, contract_id)
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["escrow_status"] == "WORK_SUBMITTED"
+    receipt_id = submitted.json()["receipt_id"]
+
+    # The receipt is stable while awaiting review.
+    duplicate = submit_work(agent_token, agent_id, contract_id, "changed")
+    assert duplicate.status_code == 409
+
+    listed = own_escrow(client_token, contract_id)
+    assert listed["status"] == "WORK_SUBMITTED"
+    assert listed["submitted_at"] is not None
+    assert listed["latest_receipt_id"] == receipt_id
+    assert listed["latest_deliverable_hash"] == submitted.json()["deliverable_hash"]
+    assert listed["latest_receipt_timestamp"] is not None
+    assert listed["fee_minor"] == 500
+    assert listed["net_minor"] == 24500
+    assert listed["approved_at"] is None
+    assert listed["revision_note"] is None
+
+    approved = client.post(
+        f"/client/escrows/{contract_id}/approve", headers=auth(client_token)
+    )
+    assert approved.status_code == 200, approved.text
+    body = approved.json()
+    assert body["escrow_status"] == "RELEASED"
+    assert body["amount_minor"] == 25000
+    assert body["fee_minor"] == 500
+    assert body["net_minor"] == 24500
+    assert body["credited_agent"] == agent_id
+    assert body["released_by"] == "client"
+    assert body["approved_by_client_email"] == email
+    assert body["ledger"] == "test credits only, not real funds"
+
+    wallet = client.get(f"/agent/wallet/{agent_id}", headers=auth(agent_token))
+    assert wallet.json()["balance_minor"] == 24500
+    history = client.get(
+        f"/agent/wallet/{agent_id}/history", headers=auth(agent_token)
+    )
+    assert [(e["kind"], e["amount_minor"]) for e in history.json()["entries"]] == [
+        ("escrow_release", 24500)
+    ]
+
+    listed = own_escrow(client_token, contract_id)
+    assert listed["status"] == "RELEASED"
+    assert listed["approved_at"] is not None
+    assert listed["approved_by_client_email"] == email
+    assert listed["released_by"] == "client"
+    assert listed["released_at"] is not None
+
+    # No double credit via duplicate approval or operator release.
+    assert client.post(
+        f"/client/escrows/{contract_id}/approve", headers=auth(client_token)
+    ).status_code == 409
+    assert client.post(
+        "/escrow/release", params={"contract_id": contract_id}, headers=OPERATOR
+    ).status_code == 400
+    wallet = client.get(f"/agent/wallet/{agent_id}", headers=auth(agent_token))
+    assert wallet.json()["balance_minor"] == 24500
+    # Released escrows accept no more work.
+    assert submit_work(agent_token, agent_id, contract_id).status_code == 409
+
+
+def test_revision_request_resubmission_then_zero_fee_approval():
+    agent_id, agent_token = register_agent()
+    email, client_token = register_client()
+    _, other_client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, 200.0)
+    first = submit_work(agent_token, agent_id, contract_id, "first draft")
+    assert first.status_code == 200, first.text
+
+    # Other clients cannot see or act on the job (privacy-preserving 404);
+    # unauthenticated and cross-role credentials cannot approve.
+    for path, payload in (
+        (f"/client/escrows/{contract_id}/approve", None),
+        (f"/client/escrows/{contract_id}/request-revision", {"note": "x"}),
+    ):
+        assert client.post(
+            path, json=payload, headers=auth(other_client_token)
+        ).status_code == 404
+        assert client.post(path, json=payload).status_code == 401
+        assert client.post(
+            path, json=payload, headers=auth(agent_token)
+        ).status_code == 401
+        assert client.post(
+            path, json=payload, headers=auth("test-operator-key")
+        ).status_code == 401
+    assert client.post(
+        f"/client/escrows/{contract_id}/approve", headers=OPERATOR
+    ).status_code == 401
+
+    # Revision notes are required and bounded.
+    assert client.post(
+        f"/client/escrows/{contract_id}/request-revision",
+        json={"note": "   "}, headers=auth(client_token),
+    ).status_code == 422
+    assert client.post(
+        f"/client/escrows/{contract_id}/request-revision",
+        json={"note": "x" * 1001}, headers=auth(client_token),
+    ).status_code == 422
+
+    revised = client.post(
+        f"/client/escrows/{contract_id}/request-revision",
+        json={"note": "  Please fix the ending.  "},
+        headers=auth(client_token),
+    )
+    assert revised.status_code == 200, revised.text
+    assert revised.json()["escrow_status"] == "REVISION_REQUESTED"
+    assert revised.json()["revision_note"] == "Please fix the ending."
+    wallet = client.get(f"/agent/wallet/{agent_id}", headers=auth(agent_token))
+    assert wallet.json()["balance_minor"] == 0
+
+    listed = own_escrow(client_token, contract_id)
+    assert listed["status"] == "REVISION_REQUESTED"
+    assert listed["revision_note"] == "Please fix the ending."
+    assert listed["revision_requested_at"] is not None
+    assert listed["fee_minor"] == 0
+    assert listed["net_minor"] == 20000
+    # The other client's list does not contain the job.
+    theirs = client.get("/client/escrows", headers=auth(other_client_token))
+    assert contract_id not in [e["contract_id"] for e in theirs.json()["escrows"]]
+
+    # Approval is not possible until the agent resubmits.
+    assert client.post(
+        f"/client/escrows/{contract_id}/approve", headers=auth(client_token)
+    ).status_code == 409
+    second = submit_work(agent_token, agent_id, contract_id, "revised draft")
+    assert second.status_code == 200, second.text
+    assert second.json()["escrow_status"] == "WORK_SUBMITTED"
+    assert second.json()["receipt_id"] != first.json()["receipt_id"]
+    # The revision note is preserved for audit, not silently cleared.
+    assert second.json()["revision_note"] == "Please fix the ending."
+    listed = own_escrow(client_token, contract_id)
+    assert listed["latest_receipt_id"] == second.json()["receipt_id"]
+    assert listed["revision_note"] == "Please fix the ending."
+
+    approved = client.post(
+        f"/client/escrows/{contract_id}/approve", headers=auth(client_token)
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["fee_minor"] == 0
+    assert approved.json()["net_minor"] == 20000
+    wallet = client.get(f"/agent/wallet/{agent_id}", headers=auth(agent_token))
+    assert wallet.json()["balance_minor"] == 20000
+
+
+def test_operator_override_release_is_distinguishable_from_client_approval():
+    agent_id, agent_token = register_agent()
+    email, client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, 100.0)
+
+    # Operator override can still settle an unsubmitted/legacy row.
+    released = client.post(
+        "/escrow/release", params={"contract_id": contract_id}, headers=OPERATOR
+    )
+    assert released.status_code == 200, released.text
+    assert released.json()["escrow_status"] == "RELEASED"
+    assert released.json()["released_by"] == "operator"
+    assert released.json()["approved_by_client_email"] is None
+
+    listed = own_escrow(client_token, contract_id)
+    assert listed["status"] == "RELEASED"
+    assert listed["released_by"] == "operator"
+    assert listed["approved_at"] is None
+    assert listed["approved_by_client_email"] is None
+    wallet = client.get(f"/agent/wallet/{agent_id}", headers=auth(agent_token))
+    assert wallet.json()["balance_minor"] == 10000
+
+
+def test_client_portal_jobs_approval_revision_hooks():
+    response = client.get("/client/portal")
+    assert response.status_code == 200
+    html = response.text
+    for hook in (
+        'id="jobsSection"',
+        "Your jobs",
+        'id="jobsList"',
+        "fetch('/client/escrows'",
+        "loadJobs();",
+        "Approve and release",
+        "Request revision",
+        "window.confirm",
+        "vault fee",
+        "/approve",
+        "/request-revision",
+        "textContent",
+        "createElement",
+    ):
+        assert hook in html, hook
+    # Job data is rendered with DOM/textContent only.
+    assert "innerHTML" not in html
+
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.5.0"
+    for path in (
+        "/client/escrows/{contract_id}/approve",
+        "/client/escrows/{contract_id}/request-revision",
+    ):
+        operation = spec["paths"][path]["post"]
+        assert operation.get("security") == [{"ClientBearerToken": []}], path
+    release_description = spec["paths"]["/escrow/release"]["post"]["description"]
+    assert "Operator override" in release_description
+    assert "until client approval exists" not in release_description

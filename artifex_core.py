@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.4.1"
+    version="3.5.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -228,6 +228,17 @@ def ensure_schema(conn):
     )
     _add_column_if_missing(conn, "escrows", "amount_minor", "BIGINT")
     _add_column_if_missing(conn, "escrows", "ledger_transaction_id", "TEXT")
+    # Phase 2 client approval/revision audit fields. Existing escrows keep
+    # working with NULLs; approval requires the new WORK_SUBMITTED state,
+    # while operator override can still release legacy rows.
+    _add_column_if_missing(conn, "escrows", "submitted_at", number_type)
+    _add_column_if_missing(conn, "escrows", "latest_receipt_id", "TEXT")
+    _add_column_if_missing(conn, "escrows", "approved_at", number_type)
+    _add_column_if_missing(conn, "escrows", "approved_by_client_email", "TEXT")
+    _add_column_if_missing(conn, "escrows", "revision_requested_at", number_type)
+    _add_column_if_missing(conn, "escrows", "revision_note", "TEXT")
+    _add_column_if_missing(conn, "escrows", "released_by", "TEXT")
+    _add_column_if_missing(conn, "escrows", "released_at", number_type)
 
 
 def _add_column_if_missing(conn, table, column, column_type):
@@ -868,6 +879,20 @@ class EscrowCreate(BaseModel):
     def email_must_be_valid(cls, value: str | None) -> str | None:
         return validate_client_email(value) if value is not None else None
 
+class ClientRevisionRequest(BaseModel):
+    note: str
+
+    @field_validator("note")
+    @classmethod
+    def note_must_be_present_and_bounded(cls, value: str) -> str:
+        note = value.strip()
+        if not note:
+            raise ValueError("Revision note is required.")
+        if len(note) > 1000:
+            raise ValueError("Revision note must be at most 1000 characters.")
+        return note
+
+
 class DeliverableSubmission(BaseModel):
     contract_id: str
     agent_id: str
@@ -971,7 +996,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.4.1",
+        "version": "3.5.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -1324,37 +1349,268 @@ def change_client_password(data: ClientPasswordChange, request: Request,
 @app.get("/client/escrows")
 def list_client_escrows(request: Request,
                         authorization=Depends(client_bearer_token)):
-    """List only escrows owned by the authenticated client."""
+    """List only escrows owned by the authenticated client.
+
+    Includes the latest receipt and the exact vault-fee/net preview so the
+    human can understand the charge before approving submitted work.
+    """
     with get_db_connection() as conn:
         client = authenticate_client(conn, request)
         rows = conn.execute(
             """
-            SELECT contract_id, client_email, agent_id, amount, amount_minor,
-                   status, created_at
-            FROM escrows
-            WHERE lower(client_email) = ?
-            ORDER BY created_at DESC, contract_id DESC
+            SELECT e.contract_id, e.client_email, e.agent_id, e.amount,
+                   e.amount_minor, e.status, e.created_at, e.submitted_at,
+                   e.latest_receipt_id, e.approved_at,
+                   e.approved_by_client_email, e.revision_requested_at,
+                   e.revision_note, e.released_by, e.released_at,
+                   r.deliverable_hash, r.timestamp
+            FROM escrows e
+            LEFT JOIN receipt_ledger r ON r.receipt_id = e.latest_receipt_id
+            WHERE lower(e.client_email) = ?
+            ORDER BY e.created_at DESC, e.contract_id DESC
             """,
             (client["client_email"],),
         ).fetchall()
         conn.commit()
     escrows = []
-    for contract_id, client_email, agent_id, amount, amount_minor, status, created_at in rows:
-        if amount_minor is None:
-            amount_minor = int(
-                (Decimal(str(amount)) * 100).to_integral_value()
-            )
+    for row in rows:
+        (contract_id, client_email, agent_id, amount, amount_minor, status,
+         created_at, submitted_at, latest_receipt_id, approved_at,
+         approved_by, revision_requested_at, revision_note, released_by,
+         released_at, deliverable_hash, receipt_timestamp) = row
+        amount_minor = escrow_amount_minor(amount, amount_minor)
+        fee_minor = vault_fee_minor(amount_minor)
         escrows.append({
             "contract_id": contract_id,
             "client_email": normalize_client_email(client_email),
             "agent_id": agent_id,
-            "amount": int(amount_minor) / 100.0,
-            "amount_minor": int(amount_minor),
+            "amount": amount_minor / 100.0,
+            "amount_minor": amount_minor,
             "status": status,
             "created_at": float(created_at) if created_at is not None else None,
+            "submitted_at": float(submitted_at) if submitted_at is not None else None,
+            "latest_receipt_id": latest_receipt_id,
+            "latest_deliverable_hash": deliverable_hash,
+            "latest_receipt_timestamp": (
+                float(receipt_timestamp) if receipt_timestamp is not None else None
+            ),
+            "approved_at": float(approved_at) if approved_at is not None else None,
+            "approved_by_client_email": approved_by,
+            "revision_requested_at": (
+                float(revision_requested_at)
+                if revision_requested_at is not None else None
+            ),
+            "revision_note": revision_note,
+            "released_by": released_by,
+            "released_at": float(released_at) if released_at is not None else None,
+            "fee_minor": fee_minor,
+            "net_minor": amount_minor - fee_minor,
             "ledger": "test credits only, not real funds",
         })
     return {"status": "success", "escrows": escrows}
+
+
+def escrow_amount_minor(amount, amount_minor) -> int:
+    if amount_minor is None:
+        amount_minor = int((Decimal(str(amount)) * 100).to_integral_value())
+    return int(amount_minor)
+
+
+def vault_fee_minor(amount_minor: int) -> int:
+    """First $200 fee-free; vault takes 10% of the portion above $200.
+
+    Rounded to the nearest minor unit (half up).
+    """
+    excess = max(0, amount_minor - 20000)
+    return (excess * 10 + 50) // 100
+
+
+def release_escrow_internal(conn, contract_id: str, released_by: str,
+                            approved_by_client_email=None,
+                            required_status=None,
+                            released_error_status=400):
+    """Shared release path for client approval and operator override.
+
+    Posts the balanced escrow_release entries and marks the escrow RELEASED
+    in the caller's transaction. ``released_by`` distinguishes a normal
+    client approval from an operator override; approved_* fields are set
+    only for client approval.
+    """
+    row = conn.execute(
+        "SELECT agent_id FROM escrows WHERE contract_id = ?", (contract_id,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Escrow contract not found.")
+    agent_id = row[0]
+    begin_write(conn, [agent_account(agent_id), f"escrow:{contract_id}"])
+    # Re-read under lock for the authoritative status/amount.
+    row = conn.execute(
+        "SELECT agent_id, amount, amount_minor, status FROM escrows "
+        "WHERE contract_id = ?",
+        (contract_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Escrow contract not found.")
+    agent_id, amount, amount_minor, status = row
+    if status == "RELEASED":
+        raise HTTPException(
+            status_code=released_error_status,
+            detail="Escrow contract has already been released.",
+        )
+    if required_status is not None and status != required_status:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Escrow must be {required_status} to approve; "
+                f"current status is {status}."
+            ),
+        )
+    amount_minor = escrow_amount_minor(amount, amount_minor)
+    agent = conn.execute(
+        "SELECT currency FROM agents WHERE agent_id = ?", (agent_id,)
+    ).fetchone()
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Agent not found.")
+    currency = (agent[0] or "USD").upper()
+    fee_minor = vault_fee_minor(amount_minor)
+    net_minor = amount_minor - fee_minor
+    entries = [(f"escrow:{contract_id}", -amount_minor),
+               (agent_account(agent_id), net_minor)]
+    if fee_minor:
+        entries.append((f"vault:{currency}", fee_minor))
+    result = post_ledger(
+        conn,
+        kind="escrow_release",
+        entries=entries,
+        idempotency_key=f"escrow-release:{contract_id}",
+        reference=contract_id,
+        memo="Test-credit escrow release with vault fee split.",
+        currency=currency,
+    )
+    released_at = _now()
+    if approved_by_client_email is not None:
+        released = conn.execute(
+            "UPDATE escrows SET status = 'RELEASED', "
+            "ledger_transaction_id = ?, approved_at = ?, "
+            "approved_by_client_email = ?, released_by = ?, released_at = ? "
+            "WHERE contract_id = ? AND status = ?",
+            (result["transaction_id"], released_at,
+             approved_by_client_email, released_by, released_at,
+             contract_id, status),
+        )
+    else:
+        released = conn.execute(
+            "UPDATE escrows SET status = 'RELEASED', "
+            "ledger_transaction_id = ?, released_by = ?, released_at = ? "
+            "WHERE contract_id = ? AND status = ?",
+            (result["transaction_id"], released_by, released_at,
+             contract_id, status),
+        )
+    if released.rowcount != 1:
+        raise HTTPException(
+            status_code=released_error_status,
+            detail="Escrow contract has already been released.",
+        )
+    return {
+        "status": "success",
+        "contract_id": contract_id,
+        "escrow_status": "RELEASED",
+        "released_amount": amount_minor / 100.0,
+        "amount_minor": amount_minor,
+        "fee_minor": fee_minor,
+        "net_minor": net_minor,
+        "credited_agent": agent_id,
+        "transaction_id": result["transaction_id"],
+        "released_by": released_by,
+        "approved_by_client_email": approved_by_client_email,
+        "ledger": "test credits only, not real funds",
+    }
+
+
+def owned_escrow_status(conn, contract_id: str, client_email: str):
+    """Return escrow status for its owner; 404 for anyone else.
+
+    A non-owner gets the same 404 as a nonexistent contract so clients
+    cannot probe other people's jobs.
+    """
+    row = conn.execute(
+        "SELECT client_email, status FROM escrows WHERE contract_id = ?",
+        (contract_id,),
+    ).fetchone()
+    if row is None or normalize_client_email(row[0] or "") != client_email:
+        raise HTTPException(status_code=404, detail="Escrow contract not found.")
+    return row[1]
+
+
+@app.post("/client/escrows/{contract_id}/approve")
+def approve_client_escrow(contract_id: str, request: Request,
+                          authorization=Depends(client_bearer_token)):
+    """Approve submitted work and release its test credits.
+
+    Only the owning client may approve, and only from WORK_SUBMITTED.
+    Release uses the same balanced ledger entries and vault fee split as
+    the operator override. Test credits only; no real money moves.
+    """
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        owned_escrow_status(conn, contract_id, client["client_email"])
+        result = release_escrow_internal(
+            conn,
+            contract_id,
+            released_by="client",
+            approved_by_client_email=client["client_email"],
+            required_status="WORK_SUBMITTED",
+            released_error_status=409,
+        )
+        conn.commit()
+    return result
+
+
+@app.post("/client/escrows/{contract_id}/request-revision")
+def request_client_escrow_revision(contract_id: str,
+                                   data: ClientRevisionRequest,
+                                   request: Request,
+                                   authorization=Depends(client_bearer_token)):
+    """Request a revision instead of approving submitted work.
+
+    Only the owning client may request a revision, and only from
+    WORK_SUBMITTED. No ledger movement occurs; the assigned agent may
+    then resubmit.
+    """
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        owned_escrow_status(conn, contract_id, client["client_email"])
+        begin_write(conn, [f"escrow:{contract_id}"])
+        status = owned_escrow_status(conn, contract_id, client["client_email"])
+        if status != "WORK_SUBMITTED":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Revision can only be requested for submitted work; "
+                    f"current status is {status}."
+                ),
+            )
+        requested_at = _now()
+        updated = conn.execute(
+            "UPDATE escrows SET status = 'REVISION_REQUESTED', "
+            "revision_requested_at = ?, revision_note = ? "
+            "WHERE contract_id = ? AND status = 'WORK_SUBMITTED'",
+            (requested_at, data.note, contract_id),
+        )
+        if updated.rowcount != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Escrow status changed; revision was not requested.",
+            )
+        conn.commit()
+    return {
+        "status": "success",
+        "contract_id": contract_id,
+        "escrow_status": "REVISION_REQUESTED",
+        "revision_note": data.note,
+        "revision_requested_at": requested_at,
+        "ledger": "test credits only, not real funds",
+    }
 
 
 # --- API Endpoints: Escrow & Validation Logic ---
@@ -1368,7 +1624,8 @@ def create_escrow(data: EscrowCreate, request: Request,
     supplied it must match the authenticated client. Verified funding is
     not implemented: this records an unfunded test-credit obligation
     (offset to a clearly named system account), not real money held.
-    Release remains operator-gated until client approval exists.
+    The assigned agent submits work, then the owning client approves it
+    (releasing test credits) or requests a revision.
     """
     with get_db_connection() as conn:
         client = authenticate_client(conn, request)
@@ -1412,114 +1669,99 @@ def create_escrow(data: EscrowCreate, request: Request,
 
     return {"status": "success", "contract_id": contract_id,
             "client_email": client["client_email"],
+            "escrow_status": "FUNDED_ESCROW",
             "message": "Test-credit escrow created. No real funds are held.",
             "amount": amount_minor / 100.0, "amount_minor": amount_minor}
-
-
-def vault_fee_minor(amount_minor: int) -> int:
-    """First $200 fee-free; vault takes 10% of the portion above $200.
-
-    Rounded to the nearest minor unit (half up).
-    """
-    excess = max(0, amount_minor - 20000)
-    return (excess * 10 + 50) // 100
 
 
 @app.post("/escrow/release")
 def release_escrow(contract_id: str, request: Request,
                    x_operator_key=Depends(operator_key)):
-    """Operator-gated release until client approval exists.
+    """Operator override release (help path, not client approval).
 
-    Posts balanced ledger entries: escrow out, agent net in, vault fee in.
-    Test credits only; no real money moves.
+    Normal release is client approval of submitted work. The operator may
+    still release a non-RELEASED escrow to help or to settle legacy rows;
+    such releases are recorded with released_by='operator' and do not
+    claim the client approved. Posts balanced ledger entries: escrow out,
+    agent net in, vault fee in. Test credits only; no real money moves.
     """
     require_operator(request)
     with get_db_connection() as conn:
-        row = conn.execute(
-            "SELECT contract_id, agent_id, amount, amount_minor, status "
-            "FROM escrows WHERE contract_id = ?",
-            (contract_id,),
-        ).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Escrow contract not found.")
-        _, agent_id, amount, amount_minor, status = row
-        if amount_minor is None:
-            amount_minor = int((Decimal(str(amount)) * 100).to_integral_value())
-        amount_minor = int(amount_minor)
-        begin_write(conn, [agent_account(agent_id), f"escrow:{contract_id}"])
-        # Re-read under lock for the authoritative status.
-        row = conn.execute(
-            "SELECT status FROM escrows WHERE contract_id = ?", (contract_id,)
-        ).fetchone()
-        if row[0] == 'RELEASED':
-            raise HTTPException(status_code=400, detail="Escrow contract has already been released.")
-        agent = conn.execute(
-            "SELECT currency FROM agents WHERE agent_id = ?", (agent_id,)
-        ).fetchone()
-        if agent is None:
-            raise HTTPException(status_code=404, detail="Agent not found.")
-        currency = (agent[0] or "USD").upper()
-        fee_minor = vault_fee_minor(amount_minor)
-        net_minor = amount_minor - fee_minor
-        entries = [(f"escrow:{contract_id}", -amount_minor),
-                   (agent_account(agent_id), net_minor)]
-        if fee_minor:
-            entries.append((f"vault:{currency}", fee_minor))
-        result = post_ledger(
-            conn,
-            kind="escrow_release",
-            entries=entries,
-            idempotency_key=f"escrow-release:{contract_id}",
-            reference=contract_id,
-            memo="Test-credit escrow release with vault fee split.",
-            currency=currency,
+        result = release_escrow_internal(
+            conn, contract_id, released_by="operator",
+            released_error_status=400,
         )
-        released = conn.execute(
-            "UPDATE escrows SET status = 'RELEASED', ledger_transaction_id = ? "
-            "WHERE contract_id = ? AND status <> 'RELEASED'",
-            (result["transaction_id"], contract_id),
-        )
-        if released.rowcount != 1:
-            raise HTTPException(status_code=400, detail="Escrow contract has already been released.")
         conn.commit()
-
-    return {"status": "success", "contract_id": contract_id,
-            "released_amount": amount_minor / 100.0,
-            "amount_minor": amount_minor, "fee_minor": fee_minor,
-            "net_minor": net_minor, "credited_agent": agent_id,
-            "transaction_id": result["transaction_id"],
-            "ledger": "test credits only, not real funds"}
+    return result
 
 
 # --- API Endpoints: Deliverables & Receipt Ledger ---
 @app.post("/agent/submit-work")
 def submit_work(data: DeliverableSubmission, request: Request,
                 authorization=Depends(agent_bearer_token)):
+    """Submit work for an assigned escrow.
+
+    Allowed from FUNDED_ESCROW, or from REVISION_REQUESTED when the client
+    asked for changes. While work is WORK_SUBMITTED the receipt is stable
+    for client review, so duplicate submissions are rejected with 409.
+    """
     with get_db_connection() as conn:
         authenticate_agent(conn, request, data.agent_id)
+        begin_write(conn, [f"escrow:{data.contract_id}"])
         row = conn.execute(
-            "SELECT contract_id, agent_id, status FROM escrows WHERE contract_id = ?",
+            "SELECT agent_id, status, revision_note FROM escrows "
+            "WHERE contract_id = ?",
             (data.contract_id,),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Escrow contract not found.")
 
-        _, agent_id, status = row
+        agent_id, status, revision_note = row
         if agent_id != data.agent_id:
             raise HTTPException(status_code=403, detail="Agent ID mismatch for this contract.")
-        if status == 'RELEASED':
+        if status == "RELEASED":
             raise HTTPException(status_code=409, detail="Escrow already released; work can no longer be submitted.")
+        if status == "WORK_SUBMITTED":
+            raise HTTPException(
+                status_code=409,
+                detail="Work is already submitted and awaiting client review.",
+            )
+        if status not in ("FUNDED_ESCROW", "REVISION_REQUESTED"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Work cannot be submitted from status {status}.",
+            )
 
         deliverable_hash = hashlib.sha256(data.deliverable_data.encode()).hexdigest()
         receipt_id = f"rcpt_{uuid.uuid4().hex[:16]}"
-
+        submitted_at = _now()
         conn.execute("""
             INSERT INTO receipt_ledger (receipt_id, contract_id, agent_id, deliverable_hash, timestamp)
             VALUES (?, ?, ?, ?, ?)
-        """, (receipt_id, data.contract_id, data.agent_id, deliverable_hash, time.time()))
+        """, (receipt_id, data.contract_id, data.agent_id, deliverable_hash, submitted_at))
+        updated = conn.execute(
+            "UPDATE escrows SET status = 'WORK_SUBMITTED', submitted_at = ?, "
+            "latest_receipt_id = ? WHERE contract_id = ? AND status = ?",
+            (submitted_at, receipt_id, data.contract_id, status),
+        )
+        if updated.rowcount != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Escrow status changed; work was not submitted.",
+            )
         conn.commit()
 
-    return {"status": "success", "receipt_id": receipt_id, "deliverable_hash": deliverable_hash}
+    return {
+        "status": "success",
+        "contract_id": data.contract_id,
+        "escrow_status": "WORK_SUBMITTED",
+        "receipt_id": receipt_id,
+        "deliverable_hash": deliverable_hash,
+        "submitted_at": submitted_at,
+        # The last revision note is preserved (not silently cleared) so the
+        # agent/client audit trail still shows what was asked to change.
+        "revision_note": revision_note,
+    }
 
 
 # --- API Endpoints: Agent Wallet Payouts & Purchases ---
@@ -1684,6 +1926,10 @@ def client_portal():
             #accountBar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; padding: 1rem; background: #1a1a1a; border: 1px solid rgba(185,150,84,0.5); border-radius: 4px; }
             #accountStatus { font-weight: bold; color: #f5d487; }
             #logoutButton { display: none; }
+            #jobsSection { display: none; flex-direction: column; gap: 1rem; background: #111; padding: 2rem; border-radius: 8px; border: 1px solid rgba(185,150,84,0.3); margin-bottom: 1rem; }
+            .job { border: 1px solid #333; border-radius: 4px; padding: 1rem; display: flex; flex-direction: column; gap: 0.5rem; }
+            .job p { margin: 0; overflow-wrap: anywhere; }
+            textarea { padding: 0.75rem; border-radius: 4px; border: 1px solid #333; background: #040404; color: #fff; font-family: inherit; }
         </style>
     </head>
     <body>
@@ -1725,6 +1971,11 @@ def client_portal():
             <button type="submit" id="escrowButton">Create Test-Credit Escrow</button>
         </form>
 
+        <section id="jobsSection">
+            <h2>Your jobs</h2>
+            <div id="jobsList"></div>
+        </section>
+
         <script>
             // The session lives in an HttpOnly cookie set by the server;
             // page JavaScript never sees or stores the token.
@@ -1746,6 +1997,13 @@ def client_portal():
                     loggedIn ? 'none' : 'flex';
                 document.getElementById('escrowForm').style.display =
                     loggedIn ? 'flex' : 'none';
+                document.getElementById('jobsSection').style.display =
+                    loggedIn ? 'flex' : 'none';
+                if (loggedIn) {
+                    loadJobs();
+                } else {
+                    document.getElementById('jobsList').replaceChildren();
+                }
             }
             async function refreshAccount() {
                 try {
@@ -1809,6 +2067,140 @@ def client_portal():
                 }
                 return json;
             }
+
+            function money(minor) {
+                return (minor / 100).toFixed(2) + ' test credits';
+            }
+            function statusLabel(status) {
+                const labels = {
+                    FUNDED_ESCROW: 'Waiting for the agent to submit work',
+                    WORK_SUBMITTED: 'Work submitted — waiting for your review',
+                    REVISION_REQUESTED: 'Revision requested — waiting for the agent',
+                    RELEASED: 'Approved and released'
+                };
+                return labels[status] || status;
+            }
+            async function loadJobs() {
+                const list = document.getElementById('jobsList');
+                try {
+                    const response = await fetch('/client/escrows', {
+                        credentials: 'same-origin',
+                        headers: { 'X-Artifex-Request': '1' }
+                    });
+                    if (response.status === 401) { setAccount(null); return; }
+                    if (!response.ok) throw new Error('Could not load your jobs.');
+                    const json = await response.json();
+                    renderJobs(json.escrows || []);
+                } catch (err) {
+                    list.replaceChildren();
+                    const message = document.createElement('p');
+                    message.textContent = 'Error: ' + err.message;
+                    list.appendChild(message);
+                }
+            }
+            function jobLine(text) {
+                const line = document.createElement('p');
+                line.textContent = text;
+                return line;
+            }
+            function renderJobs(escrows) {
+                const list = document.getElementById('jobsList');
+                list.replaceChildren();
+                if (!escrows.length) {
+                    list.appendChild(jobLine('No jobs yet. Create a test-credit escrow above.'));
+                    return;
+                }
+                escrows.forEach(function(job) {
+                    const card = document.createElement('div');
+                    card.className = 'job';
+                    const title = document.createElement('h3');
+                    title.textContent = 'Job for ' + job.agent_id;
+                    card.appendChild(title);
+                    card.appendChild(jobLine('Amount: ' + money(job.amount_minor)));
+                    card.appendChild(jobLine('Status: ' + statusLabel(job.status)));
+                    card.appendChild(jobLine('Contract ID: ' + job.contract_id));
+                    if (job.latest_receipt_id) {
+                        card.appendChild(jobLine('Receipt: ' + job.latest_receipt_id));
+                    }
+                    if (job.latest_deliverable_hash) {
+                        card.appendChild(jobLine(
+                            'Deliverable hash: ' + job.latest_deliverable_hash.slice(0, 16) + '…'
+                        ));
+                    }
+                    card.appendChild(jobLine(
+                        'If approved: agent receives ' + money(job.net_minor) +
+                        '; vault fee ' + money(job.fee_minor) + '.'
+                    ));
+                    if (job.revision_note) {
+                        card.appendChild(jobLine('Revision note: ' + job.revision_note));
+                    }
+                    if (job.status === 'WORK_SUBMITTED') {
+                        const approveButton = document.createElement('button');
+                        approveButton.type = 'button';
+                        approveButton.textContent = 'Approve and release';
+                        const noteInput = document.createElement('textarea');
+                        noteInput.placeholder = 'What should the agent change?';
+                        noteInput.maxLength = 1000;
+                        const revisionButton = document.createElement('button');
+                        revisionButton.type = 'button';
+                        revisionButton.textContent = 'Request revision';
+                        approveButton.addEventListener('click', async function() {
+                            const confirmed = window.confirm(
+                                'Approve this work and release ' + money(job.amount_minor) +
+                                '? The agent receives ' + money(job.net_minor) +
+                                ' and the vault fee is ' + money(job.fee_minor) +
+                                '. Test credits only; no real money moves.'
+                            );
+                            if (!confirmed) return;
+                            const restoreApprove = setPending(approveButton, 'Approving…');
+                            revisionButton.disabled = true;
+                            show('Approving…');
+                            try {
+                                const json = await postJson(
+                                    '/client/escrows/' + encodeURIComponent(job.contract_id) + '/approve',
+                                    {}, true
+                                );
+                                show('Approved. Agent received ' + money(json.net_minor) +
+                                     '; vault fee ' + money(json.fee_minor) + '.');
+                                await loadJobs();
+                            } catch (err) {
+                                show('Error: ' + err.message);
+                            } finally {
+                                restoreApprove();
+                                revisionButton.disabled = false;
+                            }
+                        });
+                        revisionButton.addEventListener('click', async function() {
+                            const note = noteInput.value.trim();
+                            if (!note) {
+                                show('Error: Write a revision note first.');
+                                noteInput.focus();
+                                return;
+                            }
+                            const restoreRevision = setPending(revisionButton, 'Requesting revision…');
+                            approveButton.disabled = true;
+                            show('Requesting revision…');
+                            try {
+                                await postJson(
+                                    '/client/escrows/' + encodeURIComponent(job.contract_id) + '/request-revision',
+                                    { note: note }, true
+                                );
+                                show('Revision requested. The agent can resubmit.');
+                                await loadJobs();
+                            } catch (err) {
+                                show('Error: ' + err.message);
+                            } finally {
+                                restoreRevision();
+                                approveButton.disabled = false;
+                            }
+                        });
+                        card.appendChild(approveButton);
+                        card.appendChild(noteInput);
+                        card.appendChild(revisionButton);
+                    }
+                    list.appendChild(card);
+                });
+            }
             document.getElementById('registerForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
                 const restoreButton = setPending(document.getElementById('registerButton'), 'Creating account…');
@@ -1867,6 +2259,7 @@ def client_portal():
                         amount: parseFloat(document.getElementById('amount').value)
                     }, true);
                     show('Success! Contract ID: ' + json.contract_id + ' ' + json.message);
+                    await loadJobs();
                 } catch(err) { show('Error: ' + err.message); }
                 finally { restoreButton(); }
             });
