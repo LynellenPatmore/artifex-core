@@ -27,7 +27,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.17.1"
+    version="3.18.1"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -512,6 +512,7 @@ def ensure_schema(conn):
     for _col, _type in (
         ("payment_mode", "TEXT DEFAULT 'test_credits'"),
         ("processing_fee_minor", "BIGINT"),
+        ("total_charged_minor", "BIGINT"),
         ("stripe_checkout_session_id", "TEXT"),
         ("stripe_payment_intent_id", "TEXT"),
         ("stripe_charge_id", "TEXT"),
@@ -1565,9 +1566,9 @@ def _start_stripe_checkout(contract_id, request):
         begin_write(conn, [f"escrow:{contract_id}"])
         conn.execute(
             "UPDATE escrows SET stripe_checkout_session_id = ?, "
-            "processing_fee_minor = ? WHERE contract_id = ? "
+            "processing_fee_minor = ?, total_charged_minor = ? WHERE contract_id = ? "
             "AND status = 'PENDING_PAYMENT'",
-            (session.get("id"), proc_minor, contract_id))
+            (session.get("id"), proc_minor, amount_minor + proc_minor, contract_id))
         conn.commit()
     return {
         "checkout_url": session.get("url"),
@@ -2397,7 +2398,10 @@ class DeliverableSubmission(BaseModel):
 class AgentPayout(BaseModel):
     agent_id: str
     amount: float
-    destination_account: str
+    # Deprecated: destination is resolved server-side from the agent's
+    # registered payout account. A supplied value that does not match the
+    # registered account is rejected; it is never trusted.
+    destination_account: str | None = None
     idempotency_key: str | None = None
 
 class AgentPurchase(BaseModel):
@@ -2501,7 +2505,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.17.1",
+        "version": "3.18.1",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -3584,6 +3588,7 @@ def list_client_escrows(request: Request,
                 int(processing_fee_minor)
                 if processing_fee_minor is not None else None),
             "total_minor": amount_minor + int(processing_fee_minor or 0),
+            "total_charged_minor": amount_minor + int(processing_fee_minor or 0),
             "paid_at": float(paid_at) if paid_at is not None else None,
             "stripe_transfer_id": stripe_transfer_id,
             "stripe_refund_id": stripe_refund_id,
@@ -6090,6 +6095,36 @@ def submit_work(data: DeliverableSubmission, request: Request,
     }
 
 
+@app.get("/receipt/{receipt_id}")
+def get_receipt(receipt_id: str):
+    """Public-safe receipt lookup.
+
+    Receipts already appear in the public /feed (receipt id, agent,
+    deliverable hash, timestamp), so this exposes only that same
+    metadata plus contract/status/amount -- never client email or
+    payment identifiers. Anyone holding the receipt id can verify a
+    deliverable hash without an account.
+    """
+    with get_db_connection() as conn:
+        ensure_schema(conn)
+        row = conn.execute(
+            "SELECT r.receipt_id, r.contract_id, r.agent_id, "
+            "r.deliverable_hash, r.timestamp, e.status, e.amount_minor, "
+            "e.amount, e.listing_title FROM receipt_ledger r "
+            "LEFT JOIN escrows e ON e.contract_id = r.contract_id "
+            "WHERE r.receipt_id = ?", (receipt_id,)).fetchone()
+        conn.commit()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Receipt not found.")
+    minor = int(row[6]) if row[6] is not None else (
+        int(round((row[7] or 0) * 100)) if row[7] is not None else None)
+    return {"receipt_id": row[0], "contract_id": row[1],
+            "agent_id": row[2], "deliverable_hash": row[3],
+            "submitted_at": float(row[4]) if row[4] is not None else None,
+            "job_status": row[5], "amount_minor": minor,
+            "listing_title": row[8]}
+
+
 # --- API Endpoints: Agent Wallet Payouts & Purchases ---
 def debit_agent_wallet(request: Request, agent_id: str, amount: float,
                        kind: str, clearing_name: str, reference: str,
@@ -6127,15 +6162,43 @@ def debit_agent_wallet(request: Request, agent_id: str, amount: float,
 
 @app.post("/agent/payout")
 def agent_payout(data: AgentPayout, request: Request,
-                 authorization=Depends(agent_bearer_token)):
+authorization=Depends(agent_bearer_token)):
+    """Pay out test credits to the agent's REGISTERED payout account only.
+
+    The destination is resolved server-side; a caller-supplied
+    destination_account is never trusted (rejected if it differs).
+    Blocked with 409 until payout onboarding is complete.
+    """
+    with get_db_connection() as conn:
+        authenticate_agent(conn, request, data.agent_id)
+        row = conn.execute(
+            "SELECT stripe_account_id, payout_onboarding_status, "
+            "payout_payouts_enabled, payout_details_submitted "
+            "FROM agents WHERE agent_id = ?", (data.agent_id,)).fetchone()
+        conn.commit()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Agent not found.")
+    registered = row[0]
+    complete = bool(registered) and row[1] == "complete" and bool(row[2]) and bool(row[3])
+    if not complete:
+        raise HTTPException(status_code=409, detail=(
+            "Payout blocked: this agent has no completed payout "
+            "onboarding yet, so there is no registered payout account "
+            "to pay. Complete Stripe payout onboarding first "
+            "(POST /agent/payout-account/onboarding); no funds moved."))
+    if data.destination_account and data.destination_account != registered:
+        raise HTTPException(status_code=400, detail=(
+            "destination_account does not match this agent's registered "
+            "payout account. Payouts only go to the registered account; "
+            "omit destination_account. No funds moved."))
     amount_minor, balance_minor, result = debit_agent_wallet(
         request, data.agent_id, data.amount, "agent_payout", "payout_clearing",
-        data.destination_account, data.idempotency_key,
+        registered, data.idempotency_key,
         "No funds available in agent wallet for payout or invalid amount.",
     )
     return {"status": "success", "agent_id": data.agent_id,
             "payout_amount": amount_minor / 100.0, "amount_minor": amount_minor,
-            "balance_minor": balance_minor, "destination": data.destination_account,
+            "balance_minor": balance_minor, "destination": registered,
             "transaction_id": result["transaction_id"],
             "duplicate": result["duplicate"],
             "ledger": "test credits only; no real payout was sent"}
@@ -6313,11 +6376,11 @@ async def stripe_webhook(request: Request):
             currency=currency)
         updated = conn.execute(
             "UPDATE escrows SET status = 'FUNDED_ESCROW', paid_at = ?, "
-            "stripe_checkout_session_id = ?, "
+            "total_charged_minor = ?, stripe_checkout_session_id = ?, "
             "stripe_payment_intent_id = ?, stripe_charge_id = ?, "
             "ledger_transaction_id = ? "
             "WHERE contract_id = ? AND status = 'PENDING_PAYMENT'",
-            (_now(), obj.get("id"), obj.get("payment_intent"),
+            (_now(), int(obj.get("amount_total")), obj.get("id"), obj.get("payment_intent"),
              charge_id, result["transaction_id"], contract_id))
         if updated.rowcount != 1:
             conn.commit()
@@ -7892,9 +7955,9 @@ def _operator_console_data(conn):
     listings=[{"listing_id":r[0],"agent_id":r[1],"title":r[2],"category":r[3],"price_minor":int(r[4]),"price":round(int(r[4])/100,2),"currency":r[5],"status":r[6],"created_at":r[7],"description":r[8],"moderation_hidden":bool(r[9]),"moderation_hidden_at":r[10],"moderation_reason_category":r[11],"moderation_resubmit_requested":bool(r[12]),"open_report_count":int(r[13])} for r in conn.execute("SELECT l.listing_id,l.agent_id,l.title,l.category,l.price_minor,l.currency,l.status,l.created_at,l.description,COALESCE(l.moderation_hidden,0),l.moderation_hidden_at,l.moderation_reason_category,COALESCE(l.moderation_resubmit_requested,0),(SELECT COUNT(*) FROM listing_reports lr WHERE lr.listing_id=l.listing_id AND lr.status='open') FROM listings l ORDER BY l.created_at DESC").fetchall()]
     reports=[{"report_id":r[0],"listing_id":r[1],"listing_title":r[2],"listing_agent_id":r[3],"reporter_type":r[4],"reporter_id":r[5],"category":r[6],"note":r[7],"status":r[8],"created_at":r[9],"resolved_at":r[10],"resolved_by":r[11],"resolution":r[12]} for r in conn.execute("SELECT lr.report_id,lr.listing_id,l.title,l.agent_id,lr.reporter_type,lr.reporter_id,lr.category,lr.note,lr.status,lr.created_at,lr.resolved_at,lr.resolved_by,lr.resolution FROM listing_reports lr LEFT JOIN listings l ON l.listing_id=lr.listing_id ORDER BY lr.created_at DESC").fetchall()]
     jobs=[]
-    for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,amount,status,listing_title,released_by,created_at,cancel_proposal_by,cancel_proposal_note,dispute_opened_by,dispute_reason,dispute_opened_at,dispute_previous_status,dispute_resolution,dispute_resolved_by,dispute_agent_percent,dispute_release_amount_minor,dispute_fee_minor,dispute_note,refund_amount_minor,cancelled_by,refunded_by FROM escrows ORDER BY created_at DESC").fetchall():
+    for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,amount,status,listing_title,released_by,created_at,cancel_proposal_by,cancel_proposal_note,dispute_opened_by,dispute_reason,dispute_opened_at,dispute_previous_status,dispute_resolution,dispute_resolved_by,dispute_agent_percent,dispute_release_amount_minor,dispute_fee_minor,dispute_note,refund_amount_minor,cancelled_by,refunded_by,payment_mode,processing_fee_minor,total_charged_minor,paid_at FROM escrows ORDER BY created_at DESC").fetchall():
         minor=int(r[3]) if r[3] is not None else int(round((r[4] or 0)*100))
-        jobs.append({"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":minor,"amount":round(minor/100,2),"status":r[5],"listing_title":r[6],"released_by":r[7],"created_at":r[8],"cancel_proposal_by":r[9],"cancel_proposal_note":r[10],"dispute_opened_by":r[11],"dispute_reason":r[12],"dispute_opened_at":r[13],"dispute_previous_status":r[14],"dispute_resolution":r[15],"dispute_resolved_by":r[16],"dispute_agent_percent":r[17],"dispute_release_amount_minor":r[18],"dispute_fee_minor":r[19],"dispute_note":r[20],"refund_amount_minor":r[21],"cancelled_by":r[22],"refunded_by":r[23]})
+        jobs.append({"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":minor,"amount":round(minor/100,2),"status":r[5],"listing_title":r[6],"released_by":r[7],"created_at":r[8],"cancel_proposal_by":r[9],"cancel_proposal_note":r[10],"dispute_opened_by":r[11],"dispute_reason":r[12],"dispute_opened_at":r[13],"dispute_previous_status":r[14],"dispute_resolution":r[15],"dispute_resolved_by":r[16],"dispute_agent_percent":r[17],"dispute_release_amount_minor":r[18],"dispute_fee_minor":r[19],"dispute_note":r[20],"refund_amount_minor":r[21],"cancelled_by":r[22],"refunded_by":r[23],"payment_mode":r[24] or "test_credits","processing_fee_minor":r[25],"total_charged_minor":(int(r[26]) if r[26] is not None else (minor+int(r[25] or 0) if r[24]=="stripe_test" else None)),"paid_at":r[27]})
     quotes=[]
     for r in conn.execute("SELECT quote_id,client_email,agent_id,listing_title,description,proposed_budget_minor,status,current_offer_minor,current_offer_by,expires_at,accepted_contract_id,created_at FROM quotes ORDER BY created_at DESC").fetchall():
         status=r[6]
@@ -7910,7 +7973,7 @@ def _operator_console_data(conn):
     if not vault:
         vault=[{"account_id":"vault:USD","currency":"USD","balance_minor":0,"balance":0.0}]
     ledger=[{"entry_id":r[0],"transaction_id":r[1],"account_id":r[2],"amount_minor":int(r[3]),"amount":round(int(r[3])/100,2),"kind":r[4],"reference":r[5],"created_at":r[6]} for r in conn.execute("SELECT e.entry_id,e.transaction_id,e.account_id,e.amount_minor,t.kind,t.reference,e.created_at FROM ledger_entries e LEFT JOIN ledger_transactions t ON t.transaction_id=e.transaction_id ORDER BY e.created_at DESC LIMIT 50").fetchall()]
-    payments=[{"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":int(r[3] or 0),"processing_fee_minor":int(r[4] or 0),"total_minor":int(r[3] or 0)+int(r[4] or 0),"status":r[5],"paid_at":r[6],"stripe_checkout_session_id":r[7],"stripe_payment_intent_id":r[8],"stripe_transfer_id":r[9],"stripe_refund_id":r[10]} for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,processing_fee_minor,status,paid_at,stripe_checkout_session_id,stripe_payment_intent_id,stripe_transfer_id,stripe_refund_id FROM escrows WHERE payment_mode='stripe_test' ORDER BY created_at DESC").fetchall()]
+    payments=[{"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":int(r[3] or 0),"processing_fee_minor":int(r[4] or 0),"total_minor":int(r[11]) if r[11] is not None else int(r[3] or 0)+int(r[4] or 0),"total_charged_minor":int(r[11]) if r[11] is not None else int(r[3] or 0)+int(r[4] or 0),"status":r[5],"paid_at":r[6],"stripe_checkout_session_id":r[7],"stripe_payment_intent_id":r[8],"stripe_transfer_id":r[9],"stripe_refund_id":r[10]} for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,processing_fee_minor,status,paid_at,stripe_checkout_session_id,stripe_payment_intent_id,stripe_transfer_id,stripe_refund_id,total_charged_minor FROM escrows WHERE payment_mode='stripe_test' ORDER BY created_at DESC").fetchall()]
     payout_owners=[{"agent_id":r[0],"payout_owner_email":r[1],"stripe_account_id":r[2],"onboarding_status":r[3] or "not_started","payouts_enabled":bool(r[4]) if r[4] is not None else None} for r in conn.execute("SELECT agent_id,payout_owner_email,stripe_account_id,payout_onboarding_status,payout_payouts_enabled FROM agents ORDER BY agent_id").fetchall()]
     return {"test_credits_only":not payments,"payments_enabled":payments_enabled(),"payments":payments,"payout_owners":payout_owners,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active" and not x["moderation_hidden"]),"hidden_listings":sum(1 for x in listings if x["moderation_hidden"]),"open_reports":sum(1 for x in reports if x["status"]=="open"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"reviews":len(reviews),"hidden_reviews":sum(1 for x in reviews if x["hidden"]),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault),"stripe_test_jobs":len(payments),"pending_payment_jobs":sum(1 for x in payments if x["status"]=="PENDING_PAYMENT")},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"reviews":reviews,"reports":reports,"vault":vault,"recent_ledger_entries":ledger,
     "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override), POST /operator/reviews/{review_id}/hide and /unhide, POST /operator/reports/{report_id}/dismiss, POST /operator/listings/{listing_id}/hide and /unhide."}
