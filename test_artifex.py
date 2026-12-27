@@ -1234,7 +1234,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.18.2"
+    assert spec["info"]["version"] == "3.19.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1536,7 +1536,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.18.2"
+    assert spec["info"]["version"] == "3.19.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1840,7 +1840,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.18.2"
+    assert spec["info"]["version"] == "3.19.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2568,7 +2568,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.18.2"
+    assert spec["info"]["version"] == "3.19.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3109,7 +3109,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.18.2"
+    assert spec["info"]["version"] == "3.19.0"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3351,7 +3351,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.18.2"
+    assert spec["info"]["version"] == "3.19.0"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3492,7 +3492,7 @@ def test_operator_hide_excludes_review_and_author_notice():
     assert "No reviews yet" in client.get("/marketplace").text
     assert "Hide review" in client.get("/operator/console").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.18.2"
+    assert spec["info"]["version"] == "3.19.0"
     for path in ("/client/escrows/{contract_id}/review",
                  "/agents/{agent_id}/reviews",
                  "/listings/{listing_id}/reviews", "/agent/reviews",
@@ -3659,7 +3659,7 @@ def test_automated_flag_goes_to_operator_queue_without_auto_hide():
     assert "Listing reports needing your decision" in console
     assert "Hide listing" in console and "Unhide listing" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.18.2"
+    assert spec["info"]["version"] == "3.19.0"
     for path in ("/client/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/request-review",
@@ -3697,20 +3697,27 @@ def configure_fake_stripe(monkeypatch, key="sk_test_fake123"):
     def fake_urlopen(request, timeout=None):
         url = request.full_url
         body = request.data.decode() if request.data else ""
-        params = dict(_parse_qsl(body))
+        try:
+            params = json.loads(body) if body.startswith("{") else dict(_parse_qsl(body))
+        except ValueError:
+            params = dict(_parse_qsl(body))
         calls.append({"url": url, "method": request.get_method(),
                       "params": params, "body": body,
                       "headers": dict(request.headers)})
         if url.endswith("/checkout/sessions"):
             return FakeStripeResponse(
                 {"id": "cs_test_fake", "url": "https://checkout.stripe.test/cs_test_fake"})
-        if url.endswith("/accounts"):
-            return FakeStripeResponse({"id": "acct_test_fake"})
-        if "/accounts/" in url:
+        if url.endswith("/v2/core/accounts"):
             return FakeStripeResponse(
-                {"id": "acct_test_fake", "charges_enabled": True,
-                 "payouts_enabled": True, "details_submitted": True})
-        if url.endswith("/account_links"):
+                {"id": "acct_test_fake", "object": "v2.core.account"})
+        if "/v2/core/accounts/" in url:
+            return FakeStripeResponse(
+                {"id": "acct_test_fake", "object": "v2.core.account",
+                 "configuration": {"recipient": {"capabilities": {
+                     "stripe_balance": {"stripe_transfers": {
+                         "status": "active"}}}}},
+                 "requirements": {"entries": []}})
+        if url.endswith("/v2/core/account_links"):
             return FakeStripeResponse(
                 {"url": "https://connect.stripe.test/onboard"})
         if url.endswith("/transfers"):
@@ -3795,11 +3802,37 @@ def test_stripe_checkout_webhook_approval_transfer(monkeypatch):
     assert onboard.status_code == 200, onboard.text
     assert onboard.json()["onboarding_url"].startswith("https://connect.stripe.test")
     assert onboard.json()["stripe_account_id"] == "acct_test_fake"
-    acct_calls = [c for c in calls if c["url"].endswith("/accounts")]
-    assert acct_calls[0]["params"]["type"] == "express"
+    acct_calls = [c for c in calls
+                  if c["url"].endswith("/v2/core/accounts")]
+    assert acct_calls, [c["url"] for c in calls]
+    create = acct_calls[0]
+    assert create["params"]["contact_email"] == "owner@example.com"
+    assert create["params"]["dashboard"] == "express"
+    assert create["params"]["identity"] == {"country": "us"}
+    assert create["params"]["defaults"]["responsibilities"] == {
+        "fees_collector": "application",
+        "losses_collector": "application"}
+    recipient = create["params"]["configuration"]["recipient"]
+    assert recipient["capabilities"]["stripe_balance"][
+        "stripe_transfers"] == {"requested": True}
+    assert "merchant" not in create["params"]["configuration"]
+    assert "type" not in create["params"]
+    assert create["headers"].get("Stripe-version") == \
+        artifex_core.STRIPE_V2_VERSION
+    link_calls = [c for c in calls
+                  if c["url"].endswith("/v2/core/account_links")]
+    assert link_calls[0]["params"]["account"] == "acct_test_fake"
+    use_case = link_calls[0]["params"]["use_case"]
+    assert use_case["type"] == "account_onboarding"
+    assert use_case["account_onboarding"]["configurations"] == ["recipient"]
+    assert use_case["account_onboarding"]["return_url"].endswith(
+        "/agent/portal?payout=return")
     status = client.get("/agent/payout-account", headers=auth(token))
     assert status.json()["payouts_enabled"] is True
+    assert status.json()["charges_enabled"] is False
     assert status.json()["onboarding_status"] == "complete"
+    get_calls = [c for c in calls if "/v2/core/accounts/" in c["url"]]
+    assert "include%5B0%5D=configuration.recipient" in get_calls[0]["url"]
 
     listing_id = make_listing(agent_id, token, 25000)  # $250
     email, ctoken = register_client()
@@ -3965,7 +3998,7 @@ def test_stripe_unverified_blocked_and_pending_cancel(monkeypatch):
                         headers=auth(ctoken), json={})
     assert retry.status_code == 409
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.18.2"
+    assert spec["info"]["version"] == "3.19.0"
     assert "/stripe/webhook" in spec["paths"]
     portal = client.get("/client/portal")
     assert "Pay by card (Stripe test mode)" in portal.text
@@ -4053,3 +4086,63 @@ def test_payment_wording_usd_not_test_credits():
     assert "' USD'" in portal
     market = client.get("/marketplace").text
     assert "usd(json.amount_minor)" in market
+
+
+def test_payout_account_v2_inactive_capability_not_complete(monkeypatch):
+    agent_id, token = register_agent()
+    calls = configure_fake_stripe(monkeypatch)
+    onboard = client.post("/agent/payout-account/onboarding",
+                          headers=auth(token),
+                          json={"payout_owner_email": "owner@example.com"})
+    assert onboard.status_code == 200, onboard.text
+    # Capability still pending: status must not read complete, and
+    # the server-side payout destination gate stays shut (409).
+    orig = artifex_core.urllib.request.urlopen
+
+    def pending_urlopen(request, timeout=None):
+        if "/v2/core/accounts/" in request.full_url:
+            capability = {"status": "pending", "status_details": {
+                "code": "requirements_past_due"}}
+            return FakeStripeResponse({
+                "id": "acct_test_fake",
+                "configuration": {"recipient": {"capabilities": {
+                    "stripe_balance": {
+                        "stripe_transfers": capability}}}},
+                "requirements": {"entries": [
+                    {"awaiting_action_from": "user"}]}})
+        return orig(request, timeout=timeout)
+
+    monkeypatch.setattr(
+        artifex_core.urllib.request, "urlopen", pending_urlopen)
+    status = client.get("/agent/payout-account", headers=auth(token))
+    assert status.json()["onboarding_status"] == "onboarding_started"
+    assert status.json()["payouts_enabled"] is False
+    blocked = client.post(
+        "/agent/payout", headers=auth(token),
+        json={"agent_id": agent_id, "amount": 1.0,
+              "destination_account": "acct_TEST_NONE"})
+    assert blocked.status_code == 409, blocked.text
+
+
+def test_payout_onboarding_v2_access_blocked_guidance(monkeypatch):
+    import io
+    agent_id, token = register_agent()
+    configure_fake_stripe(monkeypatch)
+
+    def failing_urlopen(request, timeout=None):
+        payload = json.dumps({"error": {
+            "code": "accounts_v2_access_blocked",
+            "message": "Accounts v2 is not enabled for your platform.",
+            "type": "invalid_request_error"}}).encode()
+        raise artifex_core.urllib.error.HTTPError(
+            request.full_url, 400, "Bad Request", {}, io.BytesIO(payload))
+
+    monkeypatch.setattr(
+        artifex_core.urllib.request, "urlopen", failing_urlopen)
+    resp = client.post("/agent/payout-account/onboarding",
+                       headers=auth(token),
+                       json={"payout_owner_email": "owner@example.com"})
+    assert resp.status_code == 502, resp.text
+    assert "accounts_v2_access_blocked" in resp.text
+    assert "enable/finish Stripe Connect" in resp.text
+    assert "sk_test" not in resp.text
