@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.11.0"
+    version="3.11.1"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -73,7 +73,10 @@ class DatabaseConnection:
 
     def execute(self, sql, params=()):
         if self.backend == "postgres":
-            sql = sql.replace("?", "%s")
+            # psycopg treats % as placeholder syntax, so a literal % in the
+            # SQL (e.g. LIKE 'vault:%') must be escaped to %% first, or the
+            # query crashes on Postgres while passing on SQLite.
+            sql = sql.replace("%", "%%").replace("?", "%s")
         cursor = self._connection.cursor()
         cursor.execute(sql, params)
         return cursor
@@ -4439,7 +4442,7 @@ def _operator_console_data(conn):
     for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,amount,status,listing_title,released_by,created_at FROM escrows ORDER BY created_at DESC").fetchall():
         minor=int(r[3]) if r[3] is not None else int(round((r[4] or 0)*100))
         jobs.append({"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":minor,"amount":round(minor/100,2),"status":r[5],"listing_title":r[6],"released_by":r[7],"created_at":r[8]})
-    vault_rows=conn.execute("SELECT account_id, COALESCE(SUM(amount_minor),0) FROM ledger_entries WHERE account_id LIKE 'vault:%' GROUP BY account_id ORDER BY account_id").fetchall()
+    vault_rows=conn.execute("SELECT account_id, COALESCE(SUM(amount_minor),0) FROM ledger_entries WHERE account_id LIKE ? GROUP BY account_id ORDER BY account_id",("vault:%",)).fetchall()
     vault=[{"account_id":r[0],"currency":r[0].split(":",1)[1] if ":" in r[0] else "USD","balance_minor":int(r[1]),"balance":round(int(r[1])/100,2)} for r in vault_rows]
     if not vault:
         vault=[{"account_id":"vault:USD","currency":"USD","balance_minor":0,"balance":0.0}]

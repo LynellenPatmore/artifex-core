@@ -1208,7 +1208,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.11.0"
+    assert spec["info"]["version"] == "3.11.1"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1510,7 +1510,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.11.0"
+    assert spec["info"]["version"] == "3.11.1"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1814,7 +1814,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.11.0"
+    assert spec["info"]["version"] == "3.11.1"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2539,7 +2539,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.11.0"
+    assert spec["info"]["version"] == "3.11.1"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -2695,3 +2695,31 @@ def test_operator_console_requires_key_and_hides_secrets():
     for forbidden in ("password_hash", "token_hash", "code_hash", "api_token",
                       "access_token", "test-operator-key"):
         assert forbidden not in raw
+
+
+def test_postgres_sql_escapes_literal_percent():
+    # Regression: operator console 500 on Render Postgres. psycopg treats
+    # % as placeholder syntax; a literal % (LIKE 'vault:%') crashed the
+    # console data endpoint while SQLite tests passed.
+    captured = {}
+
+    class FakeCursor:
+        def execute(self, sql, params=()):
+            captured["sql"] = sql
+            captured["params"] = params
+
+    class FakeConnection:
+        def cursor(self):
+            return FakeCursor()
+
+    conn = artifex_core.DatabaseConnection("postgres", FakeConnection())
+    conn.execute(
+        "SELECT * FROM ledger_entries WHERE account_id LIKE 'vault:%' "
+        "AND account_id <> ?",
+        ("vault:EUR",),
+    )
+    assert captured["sql"] == (
+        "SELECT * FROM ledger_entries WHERE account_id LIKE 'vault:%%' "
+        "AND account_id <> %s"
+    )
+    assert captured["params"] == ("vault:EUR",)
