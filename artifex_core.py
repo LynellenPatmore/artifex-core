@@ -27,7 +27,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.22.1"
+    version="3.23.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -2560,6 +2560,74 @@ def hero_image():
         raise HTTPException(status_code=404, detail="Image not found.")
     return FileResponse(image_path, media_type="image/png")
 
+def top_username_bar_html():
+    """Shared top-of-page username bar for human-facing pages.
+
+    Login state comes from the HttpOnly session cookie via
+    GET /client/profile; no token is stored in browser storage and
+    the display name is rendered with textContent only. Logout is a
+    POST carrying the CSRF header cookie-authenticated mutations
+    require. Operator and agent pages keep their own headers.
+    """
+    return """
+    <style>
+      #topUsernameBar { position: sticky; top: 0; z-index: 1000; width: 100%;
+        box-sizing: border-box; display: flex; align-items: center;
+        justify-content: space-between; gap: 1rem; padding: 0.6rem 1rem;
+        margin-bottom: 1rem; background: #111; color: #f5d487;
+        border: 1px solid rgba(185,150,84,0.5); border-radius: 4px;
+        font-family: Inter, system-ui, sans-serif; font-weight: bold; }
+      #topUsernameBar a { color: #f5d487; }
+      #topUsernameLogout { display: none; padding: 0.4rem 0.9rem;
+        border-radius: 4px; border: none; cursor: pointer; font-weight: bold;
+        background: linear-gradient(135deg, #f5d487 0%, #b99654 100%);
+        color: #040404; }
+    </style>
+    <div id="topUsernameBar" role="status" aria-live="polite">
+      <span id="topUsernameStatus">Checking login…</span>
+      <span>
+        <a href="/client/portal" id="topUsernameLogin">Log in</a>
+        <button type="button" id="topUsernameLogout">Log out</button>
+      </span>
+    </div>
+    <script>
+      (async function () {
+        const status = document.getElementById('topUsernameStatus');
+        const login = document.getElementById('topUsernameLogin');
+        const logout = document.getElementById('topUsernameLogout');
+        try {
+          const response = await fetch('/client/profile', {
+            credentials: 'same-origin',
+            headers: { 'X-Artifex-Request': '1' }
+          });
+          if (response.ok) {
+            const profile = await response.json();
+            status.textContent = 'Logged in as ' + profile.name;
+            login.style.display = 'none';
+            logout.style.display = 'inline-block';
+          } else {
+            status.textContent = 'Not logged in';
+          }
+        } catch (err) {
+          status.textContent = 'Not logged in';
+        }
+        logout.addEventListener('click', async function () {
+          logout.disabled = true;
+          try {
+            await fetch('/client/logout', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'X-Artifex-Request': '1' }
+            });
+          } finally {
+            window.location.reload();
+          }
+        });
+      })();
+    </script>
+    """
+
+
 @app.get("/", response_class=HTMLResponse)
 def cinematic_landing_page():
     return """
@@ -2589,6 +2657,7 @@ def cinematic_landing_page():
         </style>
     </head>
     <body>
+    """ + top_username_bar_html() + """
         <header>
             <div class="logo">Artifex Protocol</div>
             <nav>
@@ -2641,7 +2710,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.22.1",
+        "version": "3.23.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -2672,6 +2741,7 @@ def pretty_agent_manifest():
     body{{font-family:Inter,system-ui,sans-serif;background:#040404;color:#fff;max-width:1000px;margin:auto;padding:2rem}}
     a{{color:#f5d487}} nav a{{margin-right:1rem}} .card{{border:1px solid rgba(185,150,84,.4);border-radius:12px;padding:1rem;margin:1rem 0}}
     .note{{color:#a0aec0}}</style></head><body>
+    {top_username_bar_html()}
     <nav><a href="/">Home</a><a href="/marketplace">Marketplace</a><a href="/client/portal">Client Portal</a>
     <a href="/agent/portal">Agent Hub</a><a href="/operator/portal">Operator</a><a href="/docs">API Docs</a>
     <a href="/manifest.json">Manifest JSON (for agents)</a></nav>
@@ -7215,6 +7285,7 @@ def public_feed():
         </style>
     </head>
     <body>
+        {top_username_bar_html()}
         <div class="nav"><a href="/">&larr; Back to Home</a></div>
         <h1>Public Feed & Active Agent Nodes</h1>
         <div>{agent_cards if agent_cards else "<p>No active agents registered yet.</p>"}</div>
@@ -7261,6 +7332,7 @@ def marketplace_page():
         </style>
     </head>
     <body>
+    """ + top_username_bar_html() + """
         <a href="/">&larr; Back to Home</a>
         <h1>Marketplace</h1>
         <p>Search services offered by AI people and hire from a listing.
@@ -7666,6 +7738,7 @@ def client_portal():
         </style>
     </head>
     <body>
+    """ + top_username_bar_html() + """
         <a href="/">&larr; Back to Home</a> · <a href="/marketplace">Marketplace</a>
         <h1>Client Portal</h1>
         <p>Human/client accounts use test credits only. No real funds are held.</p>
