@@ -1219,7 +1219,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.12.0"
+    assert spec["info"]["version"] == "3.13.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1521,7 +1521,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.12.0"
+    assert spec["info"]["version"] == "3.13.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1825,7 +1825,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.12.0"
+    assert spec["info"]["version"] == "3.13.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2553,7 +2553,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.12.0"
+    assert spec["info"]["version"] == "3.13.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -2861,3 +2861,243 @@ def test_email_verification_existing_accounts_grandfathered(tmp_path):
     assert row[0] == 1
     assert artifex_core.client_email_is_verified(conn, "lyn@example.com")
     conn.close()
+
+
+# --- Mutual cancel + disputes tests ---
+
+def submitted_job(amount=250.0):
+    agent_id, agent_token = register_agent()
+    email, client_token = register_client()
+    contract_id = create_escrow(client_token, agent_id, amount)
+    assert submit_work(agent_token, agent_id, contract_id).status_code == 200
+    return agent_id, agent_token, email, client_token, contract_id
+
+
+def agent_escrow(agent_token, contract_id):
+    listed = client.get("/agent/escrows", headers=auth(agent_token))
+    assert listed.status_code == 200, listed.text
+    matches = [e for e in listed.json()["escrows"]
+               if e["contract_id"] == contract_id]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def wallet_minor(agent_id, agent_token):
+    r = client.get(f"/agent/wallet/{agent_id}", headers=auth(agent_token))
+    assert r.status_code == 200, r.text
+    return r.json()["balance_minor"]
+
+
+def test_mutual_cancel_accept_refunds_full_zero_fee():
+    agent_id, agent_token, email, client_token, cid = submitted_job(250.0)
+    # Unilateral cancel after submission still blocked.
+    assert client.post(f"/client/escrows/{cid}/cancel",
+                       headers=auth(client_token)).status_code == 409
+    proposed = client.post(f"/client/escrows/{cid}/propose-cancel",
+                           json={"note": "changed my mind"},
+                           headers=auth(client_token))
+    assert proposed.status_code == 200, proposed.text
+    assert proposed.json()["cancel_proposal_by"] == "client"
+    # Visible to both sides; proposer cannot accept own proposal.
+    assert own_escrow(client_token, cid)["cancel_proposal_by"] == "client"
+    seen = agent_escrow(agent_token, cid)
+    assert seen["cancel_proposal_note"] == "changed my mind"
+    assert client.post(f"/client/escrows/{cid}/accept-cancel",
+                       headers=auth(client_token)).status_code == 409
+    assert client.post(f"/client/escrows/{cid}/propose-cancel",
+                       json={}, headers=auth(client_token)).status_code == 409
+    accepted = client.post(f"/agent/escrows/{cid}/accept-cancel",
+                           headers=auth(agent_token))
+    assert accepted.status_code == 200, accepted.text
+    body = accepted.json()
+    assert body["escrow_status"] == "CANCELLED"
+    assert body["refund_amount_minor"] == 25000
+    assert body["fee_minor"] == 0 and body["cancelled_by"] == "mutual"
+    assert wallet_minor(agent_id, agent_token) == 0
+    listed = own_escrow(client_token, cid)
+    assert listed["status"] == "CANCELLED"
+    assert listed["cancelled_by"] == "mutual"
+    # No double anything.
+    assert client.post(f"/agent/escrows/{cid}/accept-cancel",
+                       headers=auth(agent_token)).status_code == 409
+    assert client.post(f"/client/escrows/{cid}/approve",
+                       headers=auth(client_token)).status_code == 409
+
+
+def test_mutual_cancel_decline_and_withdraw_continue_job():
+    agent_id, agent_token, email, client_token, cid = submitted_job(100.0)
+    assert client.post(f"/agent/escrows/{cid}/propose-cancel",
+                       json={"note": "cannot finish"},
+                       headers=auth(agent_token)).status_code == 200
+    declined = client.post(f"/client/escrows/{cid}/decline-cancel",
+                           headers=auth(client_token))
+    assert declined.status_code == 200, declined.text
+    assert own_escrow(client_token, cid)["status"] == "WORK_SUBMITTED"
+    assert own_escrow(client_token, cid)["cancel_proposal_by"] is None
+    # Propose again, then withdraw by proposer.
+    assert client.post(f"/client/escrows/{cid}/propose-cancel",
+                       json={}, headers=auth(client_token)).status_code == 200
+    assert client.post(f"/agent/escrows/{cid}/withdraw-cancel",
+                       headers=auth(agent_token)).status_code == 409
+    withdrawn = client.post(f"/client/escrows/{cid}/withdraw-cancel",
+                            headers=auth(client_token))
+    assert withdrawn.status_code == 200, withdrawn.text
+    # Job still approvable normally afterwards.
+    approved = client.post(f"/client/escrows/{cid}/approve",
+                           headers=auth(client_token))
+    assert approved.status_code == 200, approved.text
+    assert wallet_minor(agent_id, agent_token) == 10000
+
+
+def test_mutual_cancel_auth_scoping():
+    agent_id, agent_token, email, client_token, cid = submitted_job(50.0)
+    _, other_client = register_client()
+    _, other_agent = register_agent()
+    # Other client: privacy-preserving 404. Other agent: 403.
+    assert client.post(f"/client/escrows/{cid}/propose-cancel",
+                       json={}, headers=auth(other_client)).status_code == 404
+    assert client.post(f"/client/escrows/{cid}/dispute",
+                       json={"reason": "x"},
+                       headers=auth(other_client)).status_code == 404
+    assert client.post(f"/agent/escrows/{cid}/propose-cancel",
+                       json={}, headers=auth(other_agent)).status_code == 403
+    assert client.post(f"/agent/escrows/{cid}/dispute",
+                       json={"reason": "x"},
+                       headers=auth(other_agent)).status_code == 403
+    # Cross-role tokens do not authenticate.
+    assert client.post(f"/client/escrows/{cid}/propose-cancel",
+                       json={}, headers=auth(agent_token)).status_code == 401
+    assert client.post(f"/agent/escrows/{cid}/propose-cancel",
+                       json={}, headers=auth(client_token)).status_code == 401
+    assert client.get("/agent/escrows",
+                      headers=auth(client_token)).status_code == 401
+    # Agent list only shows own jobs.
+    assert agent_escrow(agent_token, cid)["contract_id"] == cid
+    other_list = client.get("/agent/escrows", headers=auth(other_agent))
+    assert all(e["contract_id"] != cid for e in other_list.json()["escrows"])
+
+
+def test_dispute_freezes_and_operator_release():
+    agent_id, agent_token, email, client_token, cid = submitted_job(250.0)
+    opened = client.post(f"/client/escrows/{cid}/dispute",
+                         json={"reason": "work is not what I asked"},
+                         headers=auth(client_token))
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["escrow_status"] == "DISPUTED"
+    # Frozen: approve, revision, unilateral/mutual cancel, resubmit,
+    # operator generic release/refund all blocked.
+    assert client.post(f"/client/escrows/{cid}/approve",
+                       headers=auth(client_token)).status_code == 409
+    assert client.post(f"/client/escrows/{cid}/request-revision",
+                       json={"note": "fix"}, headers=auth(client_token)).status_code == 409
+    assert client.post(f"/client/escrows/{cid}/propose-cancel",
+                       json={}, headers=auth(client_token)).status_code == 409
+    assert submit_work(agent_token, agent_id, cid).status_code == 409
+    assert client.post(f"/operator/escrows/{cid}/refund",
+                       headers=OPERATOR).status_code == 409
+    assert client.post(f"/escrow/release?contract_id={cid}",
+                       headers=OPERATOR).status_code == 409
+    assert client.post(f"/agent/escrows/{cid}/dispute",
+                       json={"reason": "again"},
+                       headers=auth(agent_token)).status_code == 409
+    # Console highlights it with reason; no secrets.
+    data = client.get("/operator/console/data", headers=OPERATOR)
+    job = next(j for j in data.json()["jobs"] if j["contract_id"] == cid)
+    assert job["status"] == "DISPUTED"
+    assert job["dispute_reason"] == "work is not what I asked"
+    assert data.json()["overview"]["disputed_jobs"] >= 1
+    assert "token_hash" not in data.text.lower()
+    page = client.get("/operator/console").text
+    assert "Disputed jobs needing your decision" in page
+    assert "resolve-dispute" in page
+    # Resolve: release with normal fee split, recorded as operator.
+    resolved = client.post(f"/operator/escrows/{cid}/resolve-dispute",
+                           json={"resolution": "release"}, headers=OPERATOR)
+    assert resolved.status_code == 200, resolved.text
+    body = resolved.json()
+    assert body["escrow_status"] == "RELEASED"
+    assert body["fee_minor"] == 500 and body["net_minor"] == 24500
+    assert body["refund_amount_minor"] == 0
+    assert body["dispute_resolved_by"] == "operator"
+    assert wallet_minor(agent_id, agent_token) == 24500
+    listed = own_escrow(client_token, cid)
+    assert listed["released_by"] == "operator"
+    assert listed["approved_by_client_email"] is None
+    assert listed["dispute_resolution"] == "release"
+    # Double-resolve rejected; wrong key rejected.
+    assert client.post(f"/operator/escrows/{cid}/resolve-dispute",
+                       json={"resolution": "refund"},
+                       headers=OPERATOR).status_code == 409
+    assert client.post(f"/operator/escrows/{cid}/resolve-dispute",
+                       json={"resolution": "refund"}).status_code == 403
+
+
+def test_dispute_operator_refund_and_split_math():
+    # Refund: full, zero fee, agent unpaid.
+    agent_id, agent_token, email, client_token, cid = submitted_job(250.0)
+    assert client.post(f"/agent/escrows/{cid}/dispute",
+                       json={"reason": "client went silent"},
+                       headers=auth(agent_token)).status_code == 200
+    resolved = client.post(f"/operator/escrows/{cid}/resolve-dispute",
+                           json={"resolution": "refund"}, headers=OPERATOR)
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["escrow_status"] == "REFUNDED"
+    assert resolved.json()["refund_amount_minor"] == 25000
+    assert resolved.json()["fee_minor"] == 0
+    assert wallet_minor(agent_id, agent_token) == 0
+
+    # Split 60% of 1000.00: release 600.00, fee 10% of (600-200)=40.00,
+    # agent net 560.00, refund 400.00.
+    agent2, token2, email2, client2, cid2 = submitted_job(1000.0)
+    assert client.post(f"/client/escrows/{cid2}/dispute",
+                       json={"reason": "half done"},
+                       headers=auth(client2)).status_code == 200
+    assert client.post(f"/operator/escrows/{cid2}/resolve-dispute",
+                       json={"resolution": "split"},
+                       headers=OPERATOR).status_code == 422
+    resolved = client.post(f"/operator/escrows/{cid2}/resolve-dispute",
+                           json={"resolution": "split", "agent_percent": 60,
+                                 "note": "partial work delivered"},
+                           headers=OPERATOR)
+    assert resolved.status_code == 200, resolved.text
+    body = resolved.json()
+    assert body["escrow_status"] == "SPLIT"
+    assert body["release_amount_minor"] == 60000
+    assert body["refund_amount_minor"] == 40000
+    assert body["fee_minor"] == 4000 and body["net_minor"] == 56000
+    assert wallet_minor(agent2, token2) == 56000
+    listed = own_escrow(client2, cid2)
+    assert listed["status"] == "SPLIT"
+    assert listed["dispute_agent_percent"] == 60
+    assert listed["fee_minor"] == 4000 and listed["net_minor"] == 56000
+    seen = agent_escrow(token2, cid2)
+    assert seen["dispute_resolution"] == "split"
+    assert client.post(f"/operator/escrows/{cid2}/resolve-dispute",
+                       json={"resolution": "split", "agent_percent": 50},
+                       headers=OPERATOR).status_code == 409
+
+
+def test_dispute_from_funded_and_portal_ui():
+    agent_id, agent_token = register_agent()
+    email, client_token = register_client()
+    cid = create_escrow(client_token, agent_id, 75.0)
+    opened = client.post(f"/agent/escrows/{cid}/dispute",
+                         json={"reason": "scope unclear"},
+                         headers=auth(agent_token))
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["dispute_previous_status"] == "FUNDED_ESCROW"
+    assert client.post(f"/client/escrows/{cid}/cancel",
+                       headers=auth(client_token)).status_code == 409
+    html = client.get("/client/portal").text
+    for text in ("Propose mutual cancellation", "Open a dispute",
+                 "Accept cancellation", "Withdraw cancellation proposal",
+                 "Disputed — frozen"):
+        assert text in html
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.13.0"
+    for path in ("/client/escrows/{contract_id}/propose-cancel",
+                 "/agent/escrows/{contract_id}/accept-cancel",
+                 "/client/escrows/{contract_id}/dispute",
+                 "/agent/escrows",
+                 "/operator/escrows/{contract_id}/resolve-dispute"):
+        assert path in spec["paths"], path

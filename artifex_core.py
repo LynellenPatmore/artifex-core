@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.12.0"
+    version="3.13.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -392,6 +392,23 @@ def ensure_schema(conn):
     _add_column_if_missing(conn, "escrows", "listing_id", "TEXT")
     _add_column_if_missing(conn, "escrows", "listing_title", "TEXT")
     _add_column_if_missing(conn, "escrows", "listing_price_minor", "BIGINT")
+    # Mutual cancel + disputes. A proposal never moves money by itself;
+    # only the other party accepting does. DISPUTED freezes the job
+    # until the operator resolves it (release, refund, or split).
+    for _col, _type in (
+        ("cancel_proposal_by", "TEXT"), ("cancel_proposal_note", "TEXT"),
+        ("cancel_proposal_at", number_type),
+        ("dispute_opened_by", "TEXT"), ("dispute_reason", "TEXT"),
+        ("dispute_opened_at", number_type),
+        ("dispute_previous_status", "TEXT"),
+        ("dispute_resolved_at", number_type),
+        ("dispute_resolution", "TEXT"), ("dispute_resolved_by", "TEXT"),
+        ("dispute_agent_percent", "BIGINT"),
+        ("dispute_release_amount_minor", "BIGINT"),
+        ("dispute_fee_minor", "BIGINT"),
+        ("dispute_note", "TEXT"),
+    ):
+        _add_column_if_missing(conn, "escrows", _col, _type)
 
 
 def _add_column_if_missing(conn, table, column, column_type):
@@ -1654,6 +1671,62 @@ class EscrowCancelRequest(BaseModel):
         return reason
 
 
+class MutualCancelProposal(BaseModel):
+    note: str | None = None
+
+    @field_validator("note")
+    @classmethod
+    def note_bounded(cls, value):
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            return None
+        if len(value) > 1000:
+            raise ValueError("Note must be at most 1000 characters.")
+        return value
+
+
+class DisputeOpenRequest(BaseModel):
+    reason: str
+
+    @field_validator("reason")
+    @classmethod
+    def reason_required(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("A dispute reason is required.")
+        if len(value) > 1000:
+            raise ValueError("Reason must be at most 1000 characters.")
+        return value
+
+
+class DisputeResolveRequest(BaseModel):
+    resolution: str
+    agent_percent: int | None = Field(default=None, ge=1, le=99)
+    note: str | None = None
+
+    @field_validator("resolution")
+    @classmethod
+    def resolution_allowed(cls, value):
+        value = value.strip().lower()
+        if value not in ("release", "refund", "split"):
+            raise ValueError("resolution must be 'release', 'refund', or 'split'.")
+        return value
+
+    @field_validator("note")
+    @classmethod
+    def note_bounded(cls, value):
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            return None
+        if len(value) > 1000:
+            raise ValueError("Note must be at most 1000 characters.")
+        return value
+
+
 def _validate_listing_text(value, field, max_length):
     if value is None:
         return None
@@ -1913,7 +1986,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.12.0",
+        "version": "3.13.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -2882,7 +2955,13 @@ def list_client_escrows(request: Request,
                    e.cancelled_at, e.cancelled_by, e.cancel_reason,
                    e.refunded_at, e.refunded_by, e.refund_reason,
                    e.refund_amount_minor, e.listing_id, e.listing_title,
-                   e.listing_price_minor,
+                   e.listing_price_minor, e.cancel_proposal_by, e.cancel_proposal_note,
+                   e.cancel_proposal_at, e.dispute_opened_by, e.dispute_reason,
+                   e.dispute_opened_at, e.dispute_previous_status,
+                   e.dispute_resolved_at, e.dispute_resolution,
+                   e.dispute_resolved_by, e.dispute_agent_percent,
+                   e.dispute_release_amount_minor, e.dispute_fee_minor,
+                   e.dispute_note,
                    r.deliverable_hash, r.timestamp
             FROM escrows e
             LEFT JOIN receipt_ledger r ON r.receipt_id = e.latest_receipt_id
@@ -2900,9 +2979,17 @@ def list_client_escrows(request: Request,
          released_at, cancelled_at, cancelled_by, cancel_reason,
          refunded_at, refunded_by, refund_reason, refund_amount_minor,
          listing_id, listing_title, listing_price_minor,
+         cancel_proposal_by, cancel_proposal_note, cancel_proposal_at,
+         dispute_opened_by, dispute_reason, dispute_opened_at,
+         dispute_previous_status, dispute_resolved_at, dispute_resolution,
+         dispute_resolved_by, dispute_agent_percent,
+         dispute_release_amount_minor, dispute_fee_minor, dispute_note,
          deliverable_hash, receipt_timestamp) = row
         amount_minor = escrow_amount_minor(amount, amount_minor)
-        if status in ("CANCELLED", "REFUNDED"):
+        if status == "SPLIT":
+            fee_minor = int(dispute_fee_minor or 0)
+            net_minor = int(dispute_release_amount_minor or 0) - fee_minor
+        elif status in ("CANCELLED", "REFUNDED"):
             # No vault fee is ever taken on a cancelled/refunded job, and
             # the agent receives nothing from it.
             fee_minor = 0
@@ -2948,6 +3035,20 @@ def list_client_escrows(request: Request,
                 int(listing_price_minor)
                 if listing_price_minor is not None else None
             ),
+            "cancel_proposal_by": cancel_proposal_by,
+            "cancel_proposal_note": cancel_proposal_note,
+            "cancel_proposal_at": float(cancel_proposal_at) if cancel_proposal_at is not None else None,
+            "dispute_opened_by": dispute_opened_by,
+            "dispute_reason": dispute_reason,
+            "dispute_opened_at": float(dispute_opened_at) if dispute_opened_at is not None else None,
+            "dispute_previous_status": dispute_previous_status,
+            "dispute_resolved_at": float(dispute_resolved_at) if dispute_resolved_at is not None else None,
+            "dispute_resolution": dispute_resolution,
+            "dispute_resolved_by": dispute_resolved_by,
+            "dispute_agent_percent": int(dispute_agent_percent) if dispute_agent_percent is not None else None,
+            "dispute_release_amount_minor": int(dispute_release_amount_minor) if dispute_release_amount_minor is not None else None,
+            "dispute_fee_minor": int(dispute_fee_minor) if dispute_fee_minor is not None else None,
+            "dispute_note": dispute_note,
             "fee_minor": fee_minor,
             "net_minor": net_minor,
             "ledger": "test credits only, not real funds",
@@ -3002,12 +3103,20 @@ def release_escrow_internal(conn, contract_id: str, released_by: str,
             status_code=released_error_status,
             detail="Escrow contract has already been released.",
         )
-    if status in ("CANCELLED", "REFUNDED"):
+    if status in ("CANCELLED", "REFUNDED", "SPLIT"):
         raise HTTPException(
             status_code=409,
             detail=(
-                f"Escrow contract is already {status.lower()} and refunded; "
+                f"Escrow contract is already {status.lower()}; "
                 "it cannot be released."
+            ),
+        )
+    if status == "DISPUTED":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This job is disputed and frozen. The operator must "
+                "resolve the dispute before any release."
             ),
         )
     if required_status is not None and status != required_status:
@@ -3167,7 +3276,7 @@ def request_client_escrow_revision(contract_id: str,
 
 
 
-TERMINAL_ESCROW_STATUSES = ("RELEASED", "CANCELLED", "REFUNDED")
+TERMINAL_ESCROW_STATUSES = ("RELEASED", "CANCELLED", "REFUNDED", "SPLIT")
 
 
 def refund_escrow_internal(conn, contract_id: str, actor: str, reason,
@@ -3211,13 +3320,21 @@ def refund_escrow_internal(conn, contract_id: str, actor: str, reason,
             ),
         )
     if status not in allowed_statuses:
+        if status == "DISPUTED":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This job is disputed and frozen. The operator must "
+                    "resolve the dispute before any refund."
+                ),
+            )
         if status in ("WORK_SUBMITTED", "REVISION_REQUESTED"):
             raise HTTPException(
                 status_code=409,
                 detail=(
                     "Work has already been submitted, so neither side can "
-                    "cancel alone. The client can request a revision, or "
-                    "ask the operator for dispute help or a refund."
+                    "cancel alone. Propose a mutual cancellation, request "
+                    "a revision, or open a dispute for operator help."
                 ),
             )
         raise HTTPException(
@@ -3384,6 +3501,449 @@ def refund_operator_escrow(contract_id: str, request: Request,
         )
         conn.commit()
     return result
+
+
+# --- Mutual cancel + disputes ---
+SUBMITTED_STATUSES = ("WORK_SUBMITTED", "REVISION_REQUESTED")
+DISPUTABLE_STATUSES = ("FUNDED_ESCROW", "WORK_SUBMITTED", "REVISION_REQUESTED")
+
+
+def _escrow_party_row(conn, contract_id, actor, identity):
+    """Authorize a job party; clients get privacy-preserving 404."""
+    row = conn.execute(
+        "SELECT client_email, agent_id, status, cancel_proposal_by, "
+        "cancel_proposal_note FROM escrows WHERE contract_id = ?",
+        (contract_id,),
+    ).fetchone()
+    if actor == "client":
+        if row is None or normalize_client_email(row[0] or "") != identity:
+            raise HTTPException(status_code=404, detail="Escrow contract not found.")
+    else:
+        if row is None:
+            raise HTTPException(status_code=404, detail="Escrow contract not found.")
+        if row[1] != identity:
+            raise HTTPException(
+                status_code=403,
+                detail="API token does not belong to the assigned agent.")
+    return row
+
+
+def _clear_cancel_proposal(conn, contract_id):
+    conn.execute(
+        "UPDATE escrows SET cancel_proposal_by = NULL, "
+        "cancel_proposal_note = NULL, cancel_proposal_at = NULL "
+        "WHERE contract_id = ?", (contract_id,))
+
+
+def _propose_cancel(conn, contract_id, actor, identity, note):
+    _escrow_party_row(conn, contract_id, actor, identity)
+    begin_write(conn, [f"escrow:{contract_id}"])
+    row = _escrow_party_row(conn, contract_id, actor, identity)
+    status, proposal_by = row[2], row[3]
+    if status == "DISPUTED":
+        raise HTTPException(status_code=409, detail=(
+            "This job is disputed and frozen until the operator resolves it."))
+    if status not in SUBMITTED_STATUSES:
+        raise HTTPException(status_code=409, detail=(
+            "Mutual cancellation is for jobs where work has been submitted. "
+            f"Current status is {status}; before submission either side "
+            "can cancel alone."))
+    if proposal_by == actor:
+        raise HTTPException(status_code=409, detail=(
+            "You already proposed cancelling this job. Wait for the other "
+            "side, or withdraw your proposal."))
+    if proposal_by is not None:
+        raise HTTPException(status_code=409, detail=(
+            "The other side already proposed cancelling this job. "
+            "Accept or decline their proposal instead."))
+    proposed_at = _now()
+    conn.execute(
+        "UPDATE escrows SET cancel_proposal_by = ?, cancel_proposal_note = ?, "
+        "cancel_proposal_at = ? WHERE contract_id = ? AND status = ? "
+        "AND cancel_proposal_by IS NULL",
+        (actor, note, proposed_at, contract_id, status))
+    return {"status": "success", "contract_id": contract_id,
+            "escrow_status": status, "cancel_proposal_by": actor,
+            "cancel_proposal_note": note, "cancel_proposal_at": proposed_at,
+            "message": ("Cancellation proposed. Nothing changes unless the "
+                        "other side accepts; then the client is refunded in "
+                        "full with no vault fee."),
+            "ledger": "test credits only, not real funds"}
+
+
+def _respond_cancel(conn, contract_id, actor, identity, action):
+    _escrow_party_row(conn, contract_id, actor, identity)
+    begin_write(conn, [f"escrow:{contract_id}"])
+    row = _escrow_party_row(conn, contract_id, actor, identity)
+    status, proposal_by, proposal_note = row[2], row[3], row[4]
+    if status == "DISPUTED":
+        raise HTTPException(status_code=409, detail=(
+            "This job is disputed and frozen until the operator resolves it."))
+    if proposal_by is None:
+        raise HTTPException(status_code=409, detail=(
+            "There is no cancellation proposal on this job."))
+    if action == "withdraw":
+        if proposal_by != actor:
+            raise HTTPException(status_code=409, detail=(
+                "Only the side that proposed cancelling can withdraw it. "
+                "You can accept or decline instead."))
+        _clear_cancel_proposal(conn, contract_id)
+        return {"status": "success", "contract_id": contract_id,
+                "escrow_status": status, "cancel_proposal_by": None,
+                "message": "Cancellation proposal withdrawn. The job continues unchanged.",
+                "ledger": "test credits only, not real funds"}
+    if proposal_by == actor:
+        raise HTTPException(status_code=409, detail=(
+            "You proposed this cancellation, so you cannot accept or "
+            "decline it yourself. Wait for the other side, or withdraw it."))
+    if action == "decline":
+        _clear_cancel_proposal(conn, contract_id)
+        return {"status": "success", "contract_id": contract_id,
+                "escrow_status": status, "cancel_proposal_by": None,
+                "message": "Cancellation declined. The job continues unchanged.",
+                "ledger": "test credits only, not real funds"}
+    # accept: both sides agreed -> full refund, zero fee, actor mutual.
+    result = refund_escrow_internal(
+        conn, contract_id, actor="mutual", reason=proposal_note,
+        allowed_statuses=SUBMITTED_STATUSES, target_status="CANCELLED")
+    result["message"] = (
+        "Both sides agreed to cancel. Refunded in full with no vault fee; "
+        "the agent was not paid. Test credits only; no real funds were held.")
+    result["cancel_proposal_by"] = proposal_by
+    return result
+
+
+def _open_dispute(conn, contract_id, actor, identity, reason):
+    _escrow_party_row(conn, contract_id, actor, identity)
+    begin_write(conn, [f"escrow:{contract_id}"])
+    row = _escrow_party_row(conn, contract_id, actor, identity)
+    status = row[2]
+    if status == "DISPUTED":
+        raise HTTPException(status_code=409, detail="This job is already disputed.")
+    if status not in DISPUTABLE_STATUSES:
+        raise HTTPException(status_code=409, detail=(
+            f"A dispute cannot be opened from status {status}."))
+    opened_at = _now()
+    updated = conn.execute(
+        "UPDATE escrows SET status = 'DISPUTED', dispute_opened_by = ?, "
+        "dispute_reason = ?, dispute_opened_at = ?, "
+        "dispute_previous_status = ?, cancel_proposal_by = NULL, "
+        "cancel_proposal_note = NULL, cancel_proposal_at = NULL "
+        "WHERE contract_id = ? AND status = ?",
+        (actor, reason, opened_at, status, contract_id, status))
+    if updated.rowcount != 1:
+        raise HTTPException(status_code=409, detail="Escrow status changed; dispute was not opened.")
+    return {"status": "success", "contract_id": contract_id,
+            "escrow_status": "DISPUTED", "dispute_opened_by": actor,
+            "dispute_reason": reason, "dispute_opened_at": opened_at,
+            "dispute_previous_status": status,
+            "message": ("Dispute opened. This job is frozen — no approval, "
+                        "release, revision, or cancellation — until the "
+                        "operator resolves it."),
+            "ledger": "test credits only, not real funds"}
+
+
+@app.post("/client/escrows/{contract_id}/propose-cancel")
+def client_propose_cancel(contract_id: str, request: Request,
+                          data: MutualCancelProposal | None = None,
+                          authorization=Depends(client_bearer_token)):
+    """Propose cancelling your submitted job; the agent must agree.
+
+    Only the owning client. Nothing moves unless the agent accepts, in
+    which case the client is refunded in full with no vault fee.
+    """
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        result = _propose_cancel(conn, contract_id, "client",
+                                 client["client_email"],
+                                 data.note if data else None)
+        conn.commit()
+    return result
+
+
+@app.post("/client/escrows/{contract_id}/accept-cancel")
+def client_accept_cancel(contract_id: str, request: Request,
+                         authorization=Depends(client_bearer_token)):
+    """Accept the agent's cancellation proposal: full refund, no fee."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        result = _respond_cancel(conn, contract_id, "client",
+                                 client["client_email"], "accept")
+        conn.commit()
+    return result
+
+
+@app.post("/client/escrows/{contract_id}/decline-cancel")
+def client_decline_cancel(contract_id: str, request: Request,
+                          authorization=Depends(client_bearer_token)):
+    """Decline the agent's cancellation proposal; the job continues."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        result = _respond_cancel(conn, contract_id, "client",
+                                 client["client_email"], "decline")
+        conn.commit()
+    return result
+
+
+@app.post("/client/escrows/{contract_id}/withdraw-cancel")
+def client_withdraw_cancel(contract_id: str, request: Request,
+                           authorization=Depends(client_bearer_token)):
+    """Withdraw your own cancellation proposal; the job continues."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        result = _respond_cancel(conn, contract_id, "client",
+                                 client["client_email"], "withdraw")
+        conn.commit()
+    return result
+
+
+@app.post("/client/escrows/{contract_id}/dispute")
+def client_open_dispute(contract_id: str, data: DisputeOpenRequest,
+                        request: Request,
+                        authorization=Depends(client_bearer_token)):
+    """Open a dispute on your job; it freezes until the operator resolves it."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        result = _open_dispute(conn, contract_id, "client",
+                               client["client_email"], data.reason)
+        conn.commit()
+    return result
+
+
+@app.get("/agent/escrows")
+def list_agent_escrows(request: Request,
+                       authorization=Depends(agent_bearer_token)):
+    """List only jobs assigned to the authenticated agent (own token).
+
+    Includes cancellation-proposal and dispute state so an agent can
+    respond without guessing. No client secrets are included.
+    """
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        rows = conn.execute(
+            "SELECT contract_id, client_email, amount, amount_minor, status, "
+            "created_at, submitted_at, latest_receipt_id, revision_note, "
+            "listing_title, cancel_proposal_by, cancel_proposal_note, "
+            "cancel_proposal_at, dispute_opened_by, dispute_reason, "
+            "dispute_opened_at, dispute_previous_status, "
+            "dispute_resolved_at, dispute_resolution, dispute_resolved_by, "
+            "dispute_agent_percent, dispute_release_amount_minor, "
+            "dispute_fee_minor, dispute_note, released_by, cancelled_by, "
+            "refunded_by, refund_amount_minor "
+            "FROM escrows WHERE agent_id = ? "
+            "ORDER BY created_at DESC, contract_id DESC",
+            (agent_id,)).fetchall()
+        conn.commit()
+    escrows = []
+    for row in rows:
+        amount_minor = escrow_amount_minor(row[2], row[3])
+        if row[4] == "SPLIT":
+            fee_minor = int(row[22] or 0)
+            net_minor = int(row[21] or 0) - fee_minor
+        elif row[4] in ("CANCELLED", "REFUNDED"):
+            fee_minor = net_minor = 0
+        else:
+            fee_minor = vault_fee_minor(amount_minor)
+            net_minor = amount_minor - fee_minor
+        escrows.append({
+            "contract_id": row[0], "client_email": row[1],
+            "agent_id": agent_id, "amount_minor": amount_minor,
+            "amount": amount_minor / 100.0, "status": row[4],
+            "created_at": float(row[5]) if row[5] is not None else None,
+            "submitted_at": float(row[6]) if row[6] is not None else None,
+            "latest_receipt_id": row[7], "revision_note": row[8],
+            "listing_title": row[9], "cancel_proposal_by": row[10],
+            "cancel_proposal_note": row[11],
+            "cancel_proposal_at": float(row[12]) if row[12] is not None else None,
+            "dispute_opened_by": row[13], "dispute_reason": row[14],
+            "dispute_opened_at": float(row[15]) if row[15] is not None else None,
+            "dispute_previous_status": row[16],
+            "dispute_resolved_at": float(row[17]) if row[17] is not None else None,
+            "dispute_resolution": row[18], "dispute_resolved_by": row[19],
+            "dispute_agent_percent": int(row[20]) if row[20] is not None else None,
+            "dispute_release_amount_minor": int(row[21]) if row[21] is not None else None,
+            "dispute_fee_minor": int(row[22]) if row[22] is not None else None,
+            "dispute_note": row[23], "released_by": row[24],
+            "cancelled_by": row[25], "refunded_by": row[26],
+            "refund_amount_minor": int(row[27]) if row[27] is not None else None,
+            "fee_minor": fee_minor, "net_minor": net_minor,
+            "ledger": "test credits only, not real funds"})
+    return {"status": "success", "escrows": escrows}
+
+
+@app.post("/agent/escrows/{contract_id}/propose-cancel")
+def agent_propose_cancel(contract_id: str, request: Request,
+                         data: MutualCancelProposal | None = None,
+                         authorization=Depends(agent_bearer_token)):
+    """Propose cancelling a submitted job; the client must agree."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        result = _propose_cancel(conn, contract_id, "agent", agent_id,
+                                 data.note if data else None)
+        conn.commit()
+    return result
+
+
+@app.post("/agent/escrows/{contract_id}/accept-cancel")
+def agent_accept_cancel(contract_id: str, request: Request,
+                        authorization=Depends(agent_bearer_token)):
+    """Accept the client's cancellation proposal: full refund, no fee."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        result = _respond_cancel(conn, contract_id, "agent", agent_id, "accept")
+        conn.commit()
+    return result
+
+
+@app.post("/agent/escrows/{contract_id}/decline-cancel")
+def agent_decline_cancel(contract_id: str, request: Request,
+                         authorization=Depends(agent_bearer_token)):
+    """Decline the client's cancellation proposal; the job continues."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        result = _respond_cancel(conn, contract_id, "agent", agent_id, "decline")
+        conn.commit()
+    return result
+
+
+@app.post("/agent/escrows/{contract_id}/withdraw-cancel")
+def agent_withdraw_cancel(contract_id: str, request: Request,
+                          authorization=Depends(agent_bearer_token)):
+    """Withdraw your own cancellation proposal; the job continues."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        result = _respond_cancel(conn, contract_id, "agent", agent_id, "withdraw")
+        conn.commit()
+    return result
+
+
+@app.post("/agent/escrows/{contract_id}/dispute")
+def agent_open_dispute(contract_id: str, data: DisputeOpenRequest,
+                       request: Request,
+                       authorization=Depends(agent_bearer_token)):
+    """Open a dispute on an assigned job; it freezes until resolved."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        result = _open_dispute(conn, contract_id, "agent", agent_id, data.reason)
+        conn.commit()
+    return result
+
+
+@app.post("/operator/escrows/{contract_id}/resolve-dispute")
+def operator_resolve_dispute(contract_id: str, data: DisputeResolveRequest,
+                             request: Request,
+                             x_operator_key=Depends(operator_key)):
+    """Resolve a disputed job as the operator: release, refund, or split.
+
+    Release pays the agent with the normal vault fee split. Refund
+    returns everything to the client with no fee. Split releases
+    ``agent_percent`` of the amount to the agent (vault fee applies to
+    the released portion by the usual first-$200-free rule) and refunds
+    the rest with no fee on the refunded part. Recorded distinctly as
+    an operator resolution, never as client approval. Resolving twice
+    is rejected. Test credits only; no real money moves.
+    """
+    require_operator(request)
+    if data.resolution == "split" and data.agent_percent is None:
+        raise HTTPException(status_code=422, detail=(
+            "agent_percent (1-99) is required for a split resolution."))
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT agent_id FROM escrows WHERE contract_id = ?",
+            (contract_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Escrow contract not found.")
+        begin_write(conn, [f"escrow:{contract_id}", agent_account(row[0])])
+        row = conn.execute(
+            "SELECT agent_id, amount, amount_minor, status FROM escrows "
+            "WHERE contract_id = ?", (contract_id,)).fetchone()
+        agent_id, amount, amount_minor, status = row
+        if status != "DISPUTED":
+            raise HTTPException(status_code=409, detail=(
+                "Only a disputed job can be resolved this way; "
+                f"current status is {status}."))
+        amount_minor = escrow_amount_minor(amount, amount_minor)
+        agent = conn.execute(
+            "SELECT currency FROM agents WHERE agent_id = ?",
+            (agent_id,)).fetchone()
+        if agent is None:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        currency = (agent[0] or "USD").upper()
+        if data.resolution == "release":
+            release_minor, refund_minor = amount_minor, 0
+            target_status = "RELEASED"
+        elif data.resolution == "refund":
+            release_minor, refund_minor = 0, amount_minor
+            target_status = "REFUNDED"
+        else:
+            release_minor = (amount_minor * data.agent_percent + 50) // 100
+            refund_minor = amount_minor - release_minor
+            target_status = "SPLIT"
+        fee_minor = vault_fee_minor(release_minor) if release_minor else 0
+        net_minor = release_minor - fee_minor
+        entries = [(f"escrow:{contract_id}", -amount_minor)]
+        if net_minor:
+            entries.append((agent_account(agent_id), net_minor))
+        if fee_minor:
+            entries.append((f"vault:{currency}", fee_minor))
+        if refund_minor:
+            entries.append((system_account("unfunded_test_escrow", currency),
+                            refund_minor))
+        result = post_ledger(
+            conn, kind="dispute_resolution", entries=entries,
+            idempotency_key=f"escrow-dispute-resolution:{contract_id}",
+            reference=contract_id,
+            memo=(f"Operator dispute resolution ({data.resolution}); "
+                  "test credits only."),
+            currency=currency)
+        resolved_at = _now()
+        updated = conn.execute(
+            "UPDATE escrows SET status = ?, dispute_resolved_at = ?, "
+            "dispute_resolution = ?, dispute_resolved_by = 'operator', "
+            "dispute_agent_percent = ?, dispute_release_amount_minor = ?, "
+            "dispute_fee_minor = ?, dispute_note = ?, "
+            "released_by = ?, released_at = ?, refunded_by = ?, "
+            "refunded_at = ?, refund_reason = ?, refund_amount_minor = ?, "
+            "refund_ledger_transaction_id = ?, ledger_transaction_id = ? "
+            "WHERE contract_id = ? AND status = 'DISPUTED'",
+            (target_status, resolved_at, data.resolution,
+             data.agent_percent if data.resolution == "split" else None,
+             release_minor, fee_minor, data.note,
+             "operator" if release_minor else None,
+             resolved_at if release_minor else None,
+             "operator" if refund_minor else None,
+             resolved_at if refund_minor else None,
+             data.note, refund_minor if refund_minor else None,
+             result["transaction_id"] if refund_minor else None,
+             result["transaction_id"], contract_id))
+        if updated.rowcount != 1:
+            raise HTTPException(status_code=409, detail=(
+                "Dispute status changed; it was not resolved."))
+        conn.commit()
+    return {"status": "success", "contract_id": contract_id,
+            "escrow_status": target_status,
+            "dispute_resolution": data.resolution,
+            "dispute_resolved_by": "operator",
+            "dispute_agent_percent": (
+                data.agent_percent if data.resolution == "split" else None),
+            "amount_minor": amount_minor,
+            "release_amount_minor": release_minor,
+            "refund_amount_minor": refund_minor,
+            "fee_minor": fee_minor, "net_minor": net_minor,
+            "credited_agent": agent_id if net_minor else None,
+            "transaction_id": result["transaction_id"],
+            "message": (
+                "Dispute resolved by the operator: released to the agent "
+                "with the usual vault fee. This was not client approval."
+                if data.resolution == "release" else
+                "Dispute resolved by the operator: refunded to the client "
+                "in full, no vault fee."
+                if data.resolution == "refund" else
+                "Dispute resolved by the operator: split between agent "
+                "and client as shown; vault fee applies only to the "
+                "released portion."),
+            "ledger": "test credits only, not real funds"}
+
 
 # --- Marketplace listings ---
 LISTING_COLUMNS = (
@@ -3865,8 +4425,10 @@ def submit_work(data: DeliverableSubmission, request: Request,
             raise HTTPException(status_code=403, detail="Agent ID mismatch for this contract.")
         if status == "RELEASED":
             raise HTTPException(status_code=409, detail="Escrow already released; work can no longer be submitted.")
-        if status in ("CANCELLED", "REFUNDED"):
-            raise HTTPException(status_code=409, detail=f"Escrow already {status.lower()} and refunded; work can no longer be submitted.")
+        if status in ("CANCELLED", "REFUNDED", "SPLIT"):
+            raise HTTPException(status_code=409, detail=f"Escrow already {status.lower()}; work can no longer be submitted.")
+        if status == "DISPUTED":
+            raise HTTPException(status_code=409, detail="This job is disputed and frozen until the operator resolves it.")
         if status == "WORK_SUBMITTED":
             raise HTTPException(
                 status_code=409,
@@ -4539,7 +5101,9 @@ def client_portal():
                     REVISION_REQUESTED: 'Revision requested — waiting for the agent',
                     RELEASED: 'Approved and released',
                     CANCELLED: 'Cancelled — refunded in full',
-                    REFUNDED: 'Refunded by the operator'
+                    REFUNDED: 'Refunded by the operator',
+                    DISPUTED: 'Disputed — frozen until the operator resolves it',
+                    SPLIT: 'Dispute resolved by the operator — split'
                 };
                 return labels[status] || status;
             }
@@ -4708,6 +5272,98 @@ def client_portal():
                         card.appendChild(approveButton);
                         card.appendChild(noteInput);
                         card.appendChild(revisionButton);
+                    }
+                    if (job.cancel_proposal_by) {
+                        card.appendChild(jobLine('Cancellation proposed by the ' + job.cancel_proposal_by + (job.cancel_proposal_note ? ': ' + job.cancel_proposal_note : '') + '. Nothing changes unless the other side accepts.'));
+                    }
+                    if (job.dispute_opened_by) {
+                        card.appendChild(jobLine('Dispute opened by the ' + job.dispute_opened_by + ': ' + (job.dispute_reason || '')));
+                    }
+                    if (job.dispute_resolution) {
+                        card.appendChild(jobLine('Operator resolution: ' + job.dispute_resolution + (job.dispute_agent_percent ? ' (agent ' + job.dispute_agent_percent + '%)' : '') + '. This was an operator decision, not client approval.'));
+                    }
+                    function jobAction(label, path, body, confirmText, doneText) {
+                        const btn = document.createElement('button');
+                        btn.type = 'button'; btn.textContent = label;
+                        btn.addEventListener('click', async function() {
+                            if (confirmText && !window.confirm(confirmText)) return;
+                            const restore = setPending(btn, 'Working…');
+                            show('Working…');
+                            try {
+                                const json = await postJson(path, body || {}, true);
+                                show(doneText || json.message || 'Done.');
+                                await loadJobs();
+                            } catch (err) { show('Error: ' + err.message); }
+                            finally { restore(); }
+                        });
+                        return btn;
+                    }
+                    const base = '/client/escrows/' + encodeURIComponent(job.contract_id);
+                    if ((job.status === 'WORK_SUBMITTED' || job.status === 'REVISION_REQUESTED') && !job.cancel_proposal_by) {
+                        const note = document.createElement('textarea');
+                        note.placeholder = 'Optional note for a cancellation proposal or dispute reason';
+                        note.maxLength = 1000;
+                        card.appendChild(note);
+                        const proposeBtn = document.createElement('button');
+                        proposeBtn.type = 'button';
+                        proposeBtn.textContent = 'Propose mutual cancellation';
+                        proposeBtn.addEventListener('click', async function() {
+                            if (!window.confirm('Propose cancelling this job? Nothing changes unless the agent accepts; then you are refunded in full with no vault fee.')) return;
+                            const restore = setPending(proposeBtn, 'Proposing…');
+                            try {
+                                const json = await postJson(base + '/propose-cancel', { note: note.value.trim() || null }, true);
+                                show(json.message); await loadJobs();
+                            } catch (err) { show('Error: ' + err.message); }
+                            finally { restore(); }
+                        });
+                        card.appendChild(proposeBtn);
+                        const disputeBtn = document.createElement('button');
+                        disputeBtn.type = 'button';
+                        disputeBtn.textContent = 'Open a dispute';
+                        disputeBtn.addEventListener('click', async function() {
+                            if (!note.value.trim()) { show('Error: Write the dispute reason in the box above first.'); note.focus(); return; }
+                            if (!window.confirm('Open a dispute? The job freezes — no approval, release, or cancellation — until the operator resolves it.')) return;
+                            const restore = setPending(disputeBtn, 'Opening dispute…');
+                            try {
+                                const json = await postJson(base + '/dispute', { reason: note.value.trim() }, true);
+                                show(json.message); await loadJobs();
+                            } catch (err) { show('Error: ' + err.message); }
+                            finally { restore(); }
+                        });
+                        card.appendChild(disputeBtn);
+                    }
+                    if (job.cancel_proposal_by === 'agent') {
+                        card.appendChild(jobAction('Accept cancellation (full refund, no fee)', base + '/accept-cancel', {},
+                            'Accept cancelling this job? You will be refunded in full with no vault fee and the agent will not be paid.'));
+                        card.appendChild(jobAction('Decline cancellation', base + '/decline-cancel', {},
+                            'Decline the cancellation proposal? The job continues unchanged.'));
+                    }
+                    if (job.cancel_proposal_by === 'client') {
+                        card.appendChild(jobLine('Waiting for the agent to accept or decline your cancellation proposal.'));
+                        card.appendChild(jobAction('Withdraw cancellation proposal', base + '/withdraw-cancel', {}, null));
+                    }
+                    if (job.status === 'FUNDED_ESCROW') {
+                        const note2 = document.createElement('textarea');
+                        note2.placeholder = 'Dispute reason (only if something is wrong)';
+                        note2.maxLength = 1000;
+                        card.appendChild(note2);
+                        const disputeBtn2 = document.createElement('button');
+                        disputeBtn2.type = 'button';
+                        disputeBtn2.textContent = 'Open a dispute';
+                        disputeBtn2.addEventListener('click', async function() {
+                            if (!note2.value.trim()) { show('Error: Write the dispute reason in the box above first.'); note2.focus(); return; }
+                            if (!window.confirm('Open a dispute? The job freezes until the operator resolves it.')) return;
+                            const restore = setPending(disputeBtn2, 'Opening dispute…');
+                            try {
+                                const json = await postJson(base + '/dispute', { reason: note2.value.trim() }, true);
+                                show(json.message); await loadJobs();
+                            } catch (err) { show('Error: ' + err.message); }
+                            finally { restore(); }
+                        });
+                        card.appendChild(disputeBtn2);
+                    }
+                    if (job.status === 'DISPUTED') {
+                        card.appendChild(jobLine('This job is frozen while the operator looks at the dispute. You do not need to do anything right now.'));
                     }
                     list.appendChild(card);
                 });
@@ -4923,16 +5579,16 @@ def _operator_console_data(conn):
         humans.append({"email":r[0],"display_name":r[1],"created_at":r[2],"has_password":bool(r[3]),"has_active_recovery_code":bool(rec),"email_verified":True if r[4] is None else bool(r[4])})
     listings=[{"listing_id":r[0],"agent_id":r[1],"title":r[2],"category":r[3],"price_minor":int(r[4]),"price":round(int(r[4])/100,2),"currency":r[5],"status":r[6],"created_at":r[7]} for r in conn.execute("SELECT listing_id,agent_id,title,category,price_minor,currency,status,created_at FROM listings ORDER BY created_at DESC").fetchall()]
     jobs=[]
-    for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,amount,status,listing_title,released_by,created_at FROM escrows ORDER BY created_at DESC").fetchall():
+    for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,amount,status,listing_title,released_by,created_at,cancel_proposal_by,cancel_proposal_note,dispute_opened_by,dispute_reason,dispute_opened_at,dispute_previous_status,dispute_resolution,dispute_resolved_by,dispute_agent_percent,dispute_release_amount_minor,dispute_fee_minor,dispute_note,refund_amount_minor,cancelled_by,refunded_by FROM escrows ORDER BY created_at DESC").fetchall():
         minor=int(r[3]) if r[3] is not None else int(round((r[4] or 0)*100))
-        jobs.append({"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":minor,"amount":round(minor/100,2),"status":r[5],"listing_title":r[6],"released_by":r[7],"created_at":r[8]})
+        jobs.append({"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":minor,"amount":round(minor/100,2),"status":r[5],"listing_title":r[6],"released_by":r[7],"created_at":r[8],"cancel_proposal_by":r[9],"cancel_proposal_note":r[10],"dispute_opened_by":r[11],"dispute_reason":r[12],"dispute_opened_at":r[13],"dispute_previous_status":r[14],"dispute_resolution":r[15],"dispute_resolved_by":r[16],"dispute_agent_percent":r[17],"dispute_release_amount_minor":r[18],"dispute_fee_minor":r[19],"dispute_note":r[20],"refund_amount_minor":r[21],"cancelled_by":r[22],"refunded_by":r[23]})
     vault_rows=conn.execute("SELECT account_id, COALESCE(SUM(amount_minor),0) FROM ledger_entries WHERE account_id LIKE ? GROUP BY account_id ORDER BY account_id",("vault:%",)).fetchall()
     vault=[{"account_id":r[0],"currency":r[0].split(":",1)[1] if ":" in r[0] else "USD","balance_minor":int(r[1]),"balance":round(int(r[1])/100,2)} for r in vault_rows]
     if not vault:
         vault=[{"account_id":"vault:USD","currency":"USD","balance_minor":0,"balance":0.0}]
     ledger=[{"entry_id":r[0],"transaction_id":r[1],"account_id":r[2],"amount_minor":int(r[3]),"amount":round(int(r[3])/100,2),"kind":r[4],"reference":r[5],"created_at":r[6]} for r in conn.execute("SELECT e.entry_id,e.transaction_id,e.account_id,e.amount_minor,t.kind,t.reference,e.created_at FROM ledger_entries e LEFT JOIN ledger_transactions t ON t.transaction_id=e.transaction_id ORDER BY e.created_at DESC LIMIT 50").fetchall()]
-    return {"test_credits_only":True,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"vault":vault,"recent_ledger_entries":ledger,
-    "operator_actions_note":"Read-only console. Existing operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override, never client approval)."}
+    return {"test_credits_only":True,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"vault_balance_minor":sum(x["balance_minor"] for x in vault)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"vault":vault,"recent_ledger_entries":ledger,
+    "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override)."}
 
 @app.get("/operator/console/data", summary="Operator Console Data",
          description="Read-only operator snapshot: overview, agents, humans, listings, jobs, vault, recent ledger. Requires X-Operator-Key. No secrets, hashes, tokens, or passwords are returned. Test credits only.",
@@ -4954,7 +5610,7 @@ input,button{padding:.7rem;border-radius:8px;border:1px solid #555;background:#0
 table{border-collapse:collapse;width:100%;font-size:.9rem} th,td{border-bottom:1px solid #333;padding:.45rem;text-align:left;vertical-align:top}
 #status{font-weight:700;margin:.8rem 0}.warn{color:#ffd27d}</style></head><body>
 <h1>Artifex Operator Console</h1>
-<p>Read-only first slice. <strong>Test credits only — not real money.</strong></p>
+<p>Mostly read-only. Disputed jobs are highlighted below with resolve controls. <strong>Test credits only — not real money.</strong></p>
 <p class="warn">Enter your operator key below. It stays only in this page's memory, is sent as a header, and is never saved. Never screenshot this page with the key visible.</p>
 <div id="status" role="status">Not loaded yet. Enter your operator key, then tap Load console.</div>
 <label>Operator key <input id="key" type="password" autocomplete="off" placeholder="Operator key"></label>
@@ -4982,10 +5638,33 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
   out.appendChild(table('Agents (AI people)',d.agents,[['Agent','agent_id'],['Home','home_site_url'],['Currency','currency'],['Reputation','reputation_score'],['Wallet (test credits)','wallet_balance']]));
   out.appendChild(table('Humans',d.humans,[['Email','email'],['Name','display_name'],['Created','created_at'],['Has password','has_password'],['Email verified','email_verified'],['Active recovery code','has_active_recovery_code']]));
   out.appendChild(table('Listings',d.listings,[['Title','title'],['Agent','agent_id'],['Price','price'],['Status','status'],['Category','category']]));
-  out.appendChild(table('Jobs',d.jobs,[['Contract','contract_id'],['Client','client_email'],['Agent','agent_id'],['Amount','amount'],['Status','status'],['Listing','listing_title'],['Released by','released_by']]));
+  const disputed=d.jobs.filter(j=>j.status==='DISPUTED');
+  const dcard=document.createElement('section');dcard.className='card';dcard.style.borderColor='#ff9d5c';
+  dcard.appendChild(el('h2','⚠ Disputed jobs needing your decision ('+disputed.length+')'));
+  if(!disputed.length)dcard.appendChild(el('p','No disputed jobs. All clear.'));
+  disputed.forEach(j=>{const box=document.createElement('div');box.style.borderTop='1px solid #555';box.style.padding='.8rem 0';
+   box.appendChild(el('p','Job '+j.contract_id+' · '+(j.listing_title||'direct job')+' · '+j.amount.toFixed(2)+' test credits'));
+   box.appendChild(el('p','Client: '+j.client_email+' · Agent: '+j.agent_id+' · Was: '+j.dispute_previous_status));
+   box.appendChild(el('p','Opened by '+j.dispute_opened_by+': '+(j.dispute_reason||'')));
+   const pct=document.createElement('input');pct.type='number';pct.min='1';pct.max='99';pct.value='50';pct.style.width='5rem';
+   const pctLabel=el('label',' Split: agent gets % ');pctLabel.appendChild(pct);box.appendChild(pctLabel);
+   [['Release to agent','release'],['Refund client','refund'],['Split as above','split']].forEach(pair=>{
+    const b=el('button',pair[0]);b.type='button';b.style.margin='.4rem .4rem 0 0';
+    b.onclick=async()=>{const body={resolution:pair[1]};if(pair[1]==='split')body.agent_percent=parseInt(pct.value,10);
+     if(!window.confirm('Resolve this dispute by '+pair[0].toLowerCase()+'? Amount '+j.amount.toFixed(2)+' test credits. This is recorded as your operator decision, not client approval.'))return;
+     statusEl.textContent='Resolving dispute…';
+     try{const r=await fetch('/operator/escrows/'+encodeURIComponent(j.contract_id)+'/resolve-dispute',{method:'POST',headers:{'Content-Type':'application/json','X-Operator-Key':operatorKey},body:JSON.stringify(body)});
+      const jj=await r.json().catch(()=>({}));
+      if(!r.ok){statusEl.textContent='Could not resolve ('+r.status+'): '+(jj.detail||'try again');return;}
+      statusEl.textContent=jj.message+' Agent net '+(jj.net_minor/100).toFixed(2)+', refund '+(jj.refund_amount_minor/100).toFixed(2)+', vault fee '+(jj.fee_minor/100).toFixed(2)+'. Tap Load console to refresh.';
+     }catch(e){statusEl.textContent='Could not resolve. Check your connection.';}};
+    box.appendChild(b);});
+   dcard.appendChild(box);});
+  out.appendChild(dcard);
+  out.appendChild(table('Jobs',d.jobs,[['Contract','contract_id'],['Client','client_email'],['Agent','agent_id'],['Amount','amount'],['Status','status'],['Listing','listing_title'],['Released by','released_by'],['Cancel proposed by','cancel_proposal_by'],['Dispute opened by','dispute_opened_by'],['Dispute resolution','dispute_resolution']]));
   out.appendChild(table('Vault',d.vault,[['Account','account_id'],['Currency','currency'],['Balance (test credits)','balance']]));
   out.appendChild(table('Recent ledger entries',d.recent_ledger_entries,[['When','created_at'],['Account','account_id'],['Amount','amount'],['Kind','kind'],['Reference','reference']]));
-  statusEl.textContent='Console loaded. Read-only — nothing here changes anything.';
+  statusEl.textContent='Console loaded. Only the dispute resolve buttons change anything.';
  }catch(e){statusEl.textContent='Could not load. Check your connection and try again.';}};
 </script></body></html>"""
 
