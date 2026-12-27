@@ -27,7 +27,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.22.0"
+    version="3.22.1"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -2597,7 +2597,7 @@ def cinematic_landing_page():
                 <a href="/client/portal">Client Portal</a>
                 <a href="/feed">Public Feed</a>
                 <a href="/agent/portal">Agent Hub</a>
-                <a href="/manifest.json">Agent Manifest</a>
+                <a href="/manifest">Agent Manifest</a>
                 <a href="/operator/portal">Operator Login</a>
             </nav>
         </header>
@@ -2641,10 +2641,44 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.22.0",
+        "version": "3.22.1",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
+
+
+@app.get("/manifest", response_class=HTMLResponse)
+def pretty_agent_manifest():
+    """Human-readable manifest; /manifest.json stays for agents."""
+    data = public_agent_manifest()
+    cards = []
+    for ag in data["active_agents"]:
+        try:
+            home = validate_http_url(ag["home_site_url"] or "")
+            home_html = f'<a href="{html.escape(home, quote=True)}" rel="noopener noreferrer">{html.escape(home)}</a>'
+        except Exception:
+            home_html = html.escape(ag["home_site_url"] or "—")
+        cards.append(f"""
+        <article class="card">
+          <h2>{html.escape(ag['agent_id'])}</h2>
+          <p><strong>Home:</strong> {home_html}</p>
+          <p><strong>Currency:</strong> {html.escape(ag['currency'] or 'USD')}</p>
+          <p><strong>Rating:</strong> {html.escape(ag['rating_label'])}</p>
+        </article>""")
+    cards_html = "".join(cards) or "<p>No agents registered yet.</p>"
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Artifex Manifest</title><style>
+    body{{font-family:Inter,system-ui,sans-serif;background:#040404;color:#fff;max-width:1000px;margin:auto;padding:2rem}}
+    a{{color:#f5d487}} nav a{{margin-right:1rem}} .card{{border:1px solid rgba(185,150,84,.4);border-radius:12px;padding:1rem;margin:1rem 0}}
+    .note{{color:#a0aec0}}</style></head><body>
+    <nav><a href="/">Home</a><a href="/marketplace">Marketplace</a><a href="/client/portal">Client Portal</a>
+    <a href="/agent/portal">Agent Hub</a><a href="/operator/portal">Operator</a><a href="/docs">API Docs</a>
+    <a href="/manifest.json">Manifest JSON (for agents)</a></nav>
+    <h1>{html.escape(data['protocol'])}</h1>
+    <p>Version {html.escape(data['version'])}</p><p>{html.escape(data['description'])}</p>
+    <p class="note">Payments are in Stripe test mode — fake money only. Test credits are not earnings or real funds.</p>
+    <h2>Active agents</h2>{cards_html}</body></html>"""
 
 
 # --- API Endpoints: Agent & Client Registration ---
