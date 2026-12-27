@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.13.0"
+    version="3.14.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -409,6 +409,48 @@ def ensure_schema(conn):
         ("dispute_note", "TEXT"),
     ):
         _add_column_if_missing(conn, "escrows", _col, _type)
+    # Custom quotes: negotiation only; no escrow or money moves until
+    # the requesting client accepts the agent's final offer. History
+    # keeps every request/offer/counter/decision.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS quotes (
+            quote_id TEXT PRIMARY KEY,
+            client_email TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            listing_id TEXT,
+            listing_title TEXT,
+            description TEXT NOT NULL,
+            proposed_budget_minor BIGINT,
+            status TEXT NOT NULL DEFAULT 'REQUESTED',
+            current_offer_minor BIGINT,
+            current_offer_delivery TEXT,
+            current_offer_note TEXT,
+            current_offer_by TEXT,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            expires_at {number_type} NOT NULL,
+            accepted_contract_id TEXT,
+            declined_by TEXT,
+            created_at {number_type} NOT NULL,
+            updated_at {number_type} NOT NULL,
+            decided_at {number_type}
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_quotes_client ON quotes (client_email, created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_quotes_agent ON quotes (agent_id, created_at)")
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS quote_history (
+            history_id TEXT PRIMARY KEY,
+            quote_id TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            amount_minor BIGINT,
+            delivery_estimate TEXT,
+            note TEXT,
+            created_at {number_type} NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_quote_history_quote ON quote_history (quote_id, created_at)")
+    _add_column_if_missing(conn, "escrows", "quote_id", "TEXT")
 
 
 def _add_column_if_missing(conn, table, column, column_type):
@@ -1881,6 +1923,43 @@ class ListingHireRequest(BaseModel):
     amount_minor: int | None = None
 
 
+class QuoteRequest(BaseModel):
+    description: str
+    proposed_budget_minor: int | None = Field(default=None, gt=0, le=10**12)
+    proposed_budget: float | None = None
+
+    @field_validator("description")
+    @classmethod
+    def description_bounded(cls, value):
+        return _validate_listing_text(value, "description", 2000)
+
+
+class QuoteOffer(BaseModel):
+    amount_minor: int = Field(gt=0, le=10**12)
+    delivery_estimate: str | None = None
+    note: str | None = None
+
+    @field_validator("delivery_estimate")
+    @classmethod
+    def delivery_bounded(cls, value):
+        if value is None or not value.strip():
+            return None
+        return _validate_listing_text(value, "delivery_estimate", 120)
+
+    @field_validator("note")
+    @classmethod
+    def note_bounded(cls, value):
+        if value is None or not value.strip():
+            return None
+        return _validate_listing_text(value, "note", 1000)
+
+
+class QuoteAccept(BaseModel):
+    # Tamper-check only; server derives agent/price from the quote.
+    agent_id: str | None = None
+    amount_minor: int | None = None
+
+
 class DeliverableSubmission(BaseModel):
     contract_id: str
     agent_id: str
@@ -1986,7 +2065,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.13.0",
+        "version": "3.14.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -2961,7 +3040,7 @@ def list_client_escrows(request: Request,
                    e.dispute_resolved_at, e.dispute_resolution,
                    e.dispute_resolved_by, e.dispute_agent_percent,
                    e.dispute_release_amount_minor, e.dispute_fee_minor,
-                   e.dispute_note,
+                   e.dispute_note, e.quote_id,
                    r.deliverable_hash, r.timestamp
             FROM escrows e
             LEFT JOIN receipt_ledger r ON r.receipt_id = e.latest_receipt_id
@@ -2984,7 +3063,7 @@ def list_client_escrows(request: Request,
          dispute_previous_status, dispute_resolved_at, dispute_resolution,
          dispute_resolved_by, dispute_agent_percent,
          dispute_release_amount_minor, dispute_fee_minor, dispute_note,
-         deliverable_hash, receipt_timestamp) = row
+         quote_id, deliverable_hash, receipt_timestamp) = row
         amount_minor = escrow_amount_minor(amount, amount_minor)
         if status == "SPLIT":
             fee_minor = int(dispute_fee_minor or 0)
@@ -3049,6 +3128,7 @@ def list_client_escrows(request: Request,
             "dispute_release_amount_minor": int(dispute_release_amount_minor) if dispute_release_amount_minor is not None else None,
             "dispute_fee_minor": int(dispute_fee_minor) if dispute_fee_minor is not None else None,
             "dispute_note": dispute_note,
+            "quote_id": quote_id,
             "fee_minor": fee_minor,
             "net_minor": net_minor,
             "ledger": "test credits only, not real funds",
@@ -4152,8 +4232,9 @@ def delete_listing(listing_id: str, request: Request,
         begin_write(conn, [agent_account(agent_id)])
         _owned_listing_or_error(conn, listing_id, agent_id)
         referenced = conn.execute(
-            "SELECT 1 FROM escrows WHERE listing_id = ? LIMIT 1",
-            (listing_id,),
+            "SELECT 1 FROM escrows WHERE listing_id = ? "
+            "UNION SELECT 1 FROM quotes WHERE listing_id = ? LIMIT 1",
+            (listing_id, listing_id),
         ).fetchone()
         if referenced is not None:
             raise HTTPException(
@@ -4234,7 +4315,7 @@ def public_listing(listing_id: str):
 
 def create_escrow_record(conn, client_email, agent_id, amount_minor,
                          listing_id=None, listing_title=None,
-                         listing_price_minor=None):
+                         listing_price_minor=None, quote_id=None):
     """Insert a test-credit escrow plus its balanced funding entries.
 
     Caller must hold the write lock. Agent and amount are supplied by
@@ -4266,12 +4347,12 @@ def create_escrow_record(conn, client_email, agent_id, amount_minor,
         INSERT INTO escrows
             (contract_id, client_email, agent_id, amount, amount_minor,
              status, created_at, ledger_transaction_id,
-             listing_id, listing_title, listing_price_minor)
-        VALUES (?, ?, ?, ?, ?, 'FUNDED_ESCROW', ?, ?, ?, ?, ?)
+             listing_id, listing_title, listing_price_minor, quote_id)
+        VALUES (?, ?, ?, ?, ?, 'FUNDED_ESCROW', ?, ?, ?, ?, ?, ?)
     """, (contract_id, client_email, agent_id,
           amount_minor / 100.0, amount_minor, time.time(),
           result["transaction_id"], listing_id, listing_title,
-          listing_price_minor))
+          listing_price_minor, quote_id))
     return contract_id
 
 
@@ -4339,6 +4420,427 @@ def hire_listing(listing_id: str, request: Request,
         "amount_minor": listing["price_minor"],
         "fee_minor": listing["fee_minor"],
         "net_minor": listing["net_minor"],
+    }
+
+
+
+# --- Custom quotes: negotiation, no money until client accepts ---
+QUOTE_EXPIRY_SECONDS = 7 * 24 * 60 * 60
+QUOTE_COLUMNS = (
+    "quote_id, client_email, agent_id, listing_id, listing_title, "
+    "description, proposed_budget_minor, status, current_offer_minor, "
+    "current_offer_delivery, current_offer_note, current_offer_by, "
+    "currency, expires_at, accepted_contract_id, declined_by, "
+    "created_at, updated_at, decided_at"
+)
+
+
+def _quote_history(conn, quote_id, actor, action, amount_minor=None,
+                   delivery=None, note=None):
+    conn.execute(
+        "INSERT INTO quote_history (history_id, quote_id, actor, action, "
+        "amount_minor, delivery_estimate, note, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (f"qhist_{uuid.uuid4().hex[:16]}", quote_id, actor, action,
+         amount_minor, delivery, note, _now()),
+    )
+
+
+def _expire_quote_if_needed(conn, row):
+    """Lazily expire open quotes; caller must hold the write lock."""
+    if row[7] in ("REQUESTED", "OFFERED") and row[13] is not None \
+            and float(row[13]) <= _now():
+        conn.execute(
+            "UPDATE quotes SET status = 'EXPIRED', updated_at = ?, "
+            "decided_at = ? WHERE quote_id = ? AND status IN "
+            "('REQUESTED', 'OFFERED')",
+            (_now(), _now(), row[0]),
+        )
+        _quote_history(conn, row[0], "system", "expired")
+        return _fetch_quote(conn, row[0])
+    return row
+
+
+def _fetch_quote(conn, quote_id):
+    return conn.execute(
+        f"SELECT {QUOTE_COLUMNS} FROM quotes WHERE quote_id = ?",
+        (quote_id,),
+    ).fetchone()
+
+
+def _quote_dict(conn, row):
+    (quote_id, client_email, agent_id, listing_id, listing_title,
+     description, proposed_budget_minor, status, current_offer_minor,
+     current_offer_delivery, current_offer_note, current_offer_by,
+     currency, expires_at, accepted_contract_id, declined_by,
+     created_at, updated_at, decided_at) = row
+    preview_minor = current_offer_minor
+    if preview_minor is None:
+        preview_minor = proposed_budget_minor
+    fee_minor = (vault_fee_minor(int(preview_minor))
+                 if preview_minor is not None else None)
+    history = [
+        {"actor": r[0], "action": r[1],
+         "amount_minor": int(r[2]) if r[2] is not None else None,
+         "delivery_estimate": r[3], "note": r[4],
+         "created_at": float(r[5]) if r[5] is not None else None}
+        for r in conn.execute(
+            "SELECT actor, action, amount_minor, delivery_estimate, "
+            "note, created_at FROM quote_history WHERE quote_id = ? "
+            "ORDER BY created_at, history_id", (quote_id,),
+        ).fetchall()
+    ]
+    return {
+        "quote_id": quote_id,
+        "client_email": normalize_client_email(client_email),
+        "agent_id": agent_id,
+        "listing_id": listing_id,
+        "listing_title": listing_title,
+        "description": description,
+        "proposed_budget_minor": (
+            int(proposed_budget_minor)
+            if proposed_budget_minor is not None else None),
+        "status": status,
+        "current_offer_minor": (
+            int(current_offer_minor)
+            if current_offer_minor is not None else None),
+        "current_offer_delivery": current_offer_delivery,
+        "current_offer_note": current_offer_note,
+        "current_offer_by": current_offer_by,
+        "currency": currency,
+        "expires_at": float(expires_at) if expires_at is not None else None,
+        "accepted_contract_id": accepted_contract_id,
+        "declined_by": declined_by,
+        "created_at": float(created_at) if created_at is not None else None,
+        "updated_at": float(updated_at) if updated_at is not None else None,
+        "decided_at": float(decided_at) if decided_at is not None else None,
+        # Fee preview for the current offer (or proposed budget):
+        # first 200.00 fee-free, vault takes 10% only above that.
+        "fee_minor": fee_minor,
+        "net_minor": (int(preview_minor) - fee_minor
+                      if preview_minor is not None else None),
+        "history": history,
+        "ledger": "test credits only, not real funds",
+    }
+
+
+def _create_quote(conn, client, agent_id, currency, listing_id,
+                  listing_title, data):
+    budget_minor = data.proposed_budget_minor
+    if budget_minor is None and data.proposed_budget is not None:
+        budget_minor = amount_to_minor(data.proposed_budget)
+    quote_id = f"quo_{uuid.uuid4().hex[:16]}"
+    now = _now()
+    conn.execute(
+        "INSERT INTO quotes (quote_id, client_email, agent_id, "
+        "listing_id, listing_title, description, "
+        "proposed_budget_minor, status, currency, expires_at, "
+        "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, "
+        "'REQUESTED', ?, ?, ?, ?)",
+        (quote_id, client["client_email"], agent_id, listing_id,
+         listing_title, data.description, budget_minor, currency,
+         now + QUOTE_EXPIRY_SECONDS, now, now),
+    )
+    _quote_history(conn, quote_id, "client", "requested", budget_minor,
+                   note=data.description)
+    return _quote_dict(conn, _fetch_quote(conn, quote_id))
+
+
+@app.post("/client/listings/{listing_id}/quote-request")
+def request_listing_quote(listing_id: str, data: QuoteRequest,
+                          request: Request,
+                          authorization=Depends(client_bearer_token)):
+    """Request a custom quote from an active listing (verified client).
+
+    No escrow is created and no money moves; the agent may offer,
+    counter, or decline. Quotes expire after 7 days.
+    """
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        require_verified_client(conn, client)
+        row = _fetch_listing(conn, listing_id)
+        if row is None or row[9] != "active":
+            raise HTTPException(
+                status_code=404,
+                detail="Listing not found or not currently available.")
+        listing = _listing_dict(row)
+        begin_write(conn, [agent_account(listing["agent_id"])])
+        row = _fetch_listing(conn, listing_id)
+        if row is None or row[9] != "active":
+            raise HTTPException(
+                status_code=404,
+                detail="Listing not found or not currently available.")
+        listing = _listing_dict(row)
+        quote = _create_quote(
+            conn, client, listing["agent_id"], listing["currency"],
+            listing["listing_id"], listing["title"], data)
+        conn.commit()
+    return {"status": "success", "quote": quote,
+            "message": "Quote requested. No job or escrow exists yet; "
+                       "the agent can offer a price or decline."}
+
+
+@app.post("/client/agents/{agent_id}/quote-request")
+def request_agent_quote(agent_id: str, data: QuoteRequest,
+                        request: Request,
+                        authorization=Depends(client_bearer_token)):
+    """Request a custom quote directly from an agent (verified client)."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        require_verified_client(conn, client)
+        begin_write(conn, [agent_account(agent_id)])
+        currency = _check_listing_currency(conn, agent_id, None)
+        quote = _create_quote(conn, client, agent_id, currency,
+                              None, None, data)
+        conn.commit()
+    return {"status": "success", "quote": quote,
+            "message": "Quote requested. No job or escrow exists yet; "
+                       "the agent can offer a price or decline."}
+
+
+def _owned_client_quote(conn, quote_id, client):
+    row = _fetch_quote(conn, quote_id)
+    if row is None or normalize_client_email(row[1]) != client["client_email"]:
+        raise HTTPException(status_code=404, detail="Quote not found.")
+    return _expire_quote_if_needed(conn, row)
+
+
+def _owned_agent_quote(conn, quote_id, agent_id):
+    row = _fetch_quote(conn, quote_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Quote not found.")
+    if row[2] != agent_id:
+        raise HTTPException(
+            status_code=403,
+            detail="API token does not belong to this quote's agent.")
+    return _expire_quote_if_needed(conn, row)
+
+
+def _require_open_quote(row):
+    if row[7] == "EXPIRED":
+        raise HTTPException(
+            status_code=409,
+            detail="This quote has expired. Request a new quote.")
+    if row[7] not in ("REQUESTED", "OFFERED"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"This quote is already {row[7].lower()}.")
+
+
+@app.get("/client/quotes")
+def list_client_quotes(request: Request,
+                       authorization=Depends(client_bearer_token)):
+    """The authenticated client's own quotes, newest first."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        begin_write(conn, [f"client:{client['client_email']}"])
+        rows = conn.execute(
+            f"SELECT {QUOTE_COLUMNS} FROM quotes "
+            "WHERE lower(client_email) = ? "
+            "ORDER BY created_at DESC, quote_id DESC",
+            (client["client_email"],),
+        ).fetchall()
+        quotes = [_quote_dict(conn, _expire_quote_if_needed(conn, r))
+                  for r in rows]
+        conn.commit()
+    return {"status": "success", "quotes": quotes}
+
+
+@app.get("/agent/quotes")
+def list_agent_quotes(request: Request,
+                      authorization=Depends(agent_bearer_token)):
+    """Quotes addressed to the authenticated agent, newest first."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        begin_write(conn, [agent_account(agent_id)])
+        rows = conn.execute(
+            f"SELECT {QUOTE_COLUMNS} FROM quotes WHERE agent_id = ? "
+            "ORDER BY created_at DESC, quote_id DESC", (agent_id,),
+        ).fetchall()
+        quotes = [_quote_dict(conn, _expire_quote_if_needed(conn, r))
+                  for r in rows]
+        conn.commit()
+    return {"status": "success", "quotes": quotes}
+
+
+@app.post("/agent/quotes/{quote_id}/offer")
+def agent_offer_quote(quote_id: str, data: QuoteOffer, request: Request,
+                      authorization=Depends(agent_bearer_token)):
+    """Offer or counter as the addressed agent.
+
+    Replaces the current offer (history is kept) and refreshes the
+    7-day expiry. No escrow exists until the client accepts.
+    """
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        begin_write(conn, [agent_account(agent_id)])
+        row = _owned_agent_quote(conn, quote_id, agent_id)
+        _require_open_quote(row)
+        if row[7] == "OFFERED" and row[11] == "agent":
+            raise HTTPException(
+                status_code=409,
+                detail="Your offer is already waiting for the client.")
+        now = _now()
+        action = "offered" if row[7] == "REQUESTED" else "countered"
+        conn.execute(
+            "UPDATE quotes SET status = 'OFFERED', "
+            "current_offer_minor = ?, current_offer_delivery = ?, "
+            "current_offer_note = ?, current_offer_by = 'agent', "
+            "expires_at = ?, updated_at = ? WHERE quote_id = ?",
+            (data.amount_minor, data.delivery_estimate, data.note,
+             now + QUOTE_EXPIRY_SECONDS, now, quote_id),
+        )
+        _quote_history(conn, quote_id, "agent", action,
+                       data.amount_minor, data.delivery_estimate,
+                       data.note)
+        quote = _quote_dict(conn, _fetch_quote(conn, quote_id))
+        conn.commit()
+    return {"status": "success", "quote": quote,
+            "message": "Offer sent. The client can accept, decline, "
+                       "or counter. No escrow exists yet."}
+
+
+@app.post("/client/quotes/{quote_id}/counter")
+def client_counter_quote(quote_id: str, data: QuoteOffer,
+                         request: Request,
+                         authorization=Depends(client_bearer_token)):
+    """Counter the agent's offer as the requesting client."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        require_verified_client(conn, client)
+        begin_write(conn, [f"client:{client['client_email']}"])
+        row = _owned_client_quote(conn, quote_id, client)
+        _require_open_quote(row)
+        if row[7] != "OFFERED" or row[11] != "agent":
+            raise HTTPException(
+                status_code=409,
+                detail="There is no agent offer to counter right now.")
+        now = _now()
+        conn.execute(
+            "UPDATE quotes SET current_offer_minor = ?, "
+            "current_offer_delivery = ?, current_offer_note = ?, "
+            "current_offer_by = 'client', expires_at = ?, "
+            "updated_at = ? WHERE quote_id = ?",
+            (data.amount_minor, data.delivery_estimate, data.note,
+             now + QUOTE_EXPIRY_SECONDS, now, quote_id),
+        )
+        _quote_history(conn, quote_id, "client", "countered",
+                       data.amount_minor, data.delivery_estimate,
+                       data.note)
+        quote = _quote_dict(conn, _fetch_quote(conn, quote_id))
+        conn.commit()
+    return {"status": "success", "quote": quote,
+            "message": "Counter sent. The agent can offer again or "
+                       "decline; a job is created only when you "
+                       "accept the agent's offer."}
+
+
+def _decline_quote(conn, row, actor):
+    _require_open_quote(row)
+    now = _now()
+    conn.execute(
+        "UPDATE quotes SET status = 'DECLINED', declined_by = ?, "
+        "updated_at = ?, decided_at = ? WHERE quote_id = ?",
+        (actor, now, now, row[0]),
+    )
+    _quote_history(conn, row[0], actor, "declined")
+    return _quote_dict(conn, _fetch_quote(conn, row[0]))
+
+
+@app.post("/client/quotes/{quote_id}/decline")
+def client_decline_quote(quote_id: str, request: Request,
+                         authorization=Depends(client_bearer_token)):
+    """Decline/withdraw a quote as the requesting client."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        begin_write(conn, [f"client:{client['client_email']}"])
+        row = _owned_client_quote(conn, quote_id, client)
+        quote = _decline_quote(conn, row, "client")
+        conn.commit()
+    return {"status": "success", "quote": quote,
+            "message": "Quote declined. No job was created."}
+
+
+@app.post("/agent/quotes/{quote_id}/decline")
+def agent_decline_quote(quote_id: str, request: Request,
+                        authorization=Depends(agent_bearer_token)):
+    """Decline a quote as the addressed agent."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        begin_write(conn, [agent_account(agent_id)])
+        row = _owned_agent_quote(conn, quote_id, agent_id)
+        quote = _decline_quote(conn, row, "agent")
+        conn.commit()
+    return {"status": "success", "quote": quote,
+            "message": "Quote declined. No job was created."}
+
+
+@app.post("/client/quotes/{quote_id}/accept")
+def client_accept_quote(quote_id: str, request: Request,
+                        data: QuoteAccept | None = None,
+                        authorization=Depends(client_bearer_token)):
+    """Accept the agent's offer: creates the escrow at the agreed price.
+
+    Agent and price are derived from the quote record on the server;
+    a body agent_id/amount that disagrees is rejected. The escrow
+    snapshots the listing (if any) and the quote id. Test credits
+    only; no real funds are held.
+    """
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        require_verified_client(conn, client)
+        begin_write(conn, [f"client:{client['client_email']}"])
+        row = _owned_client_quote(conn, quote_id, client)
+        _require_open_quote(row)
+        if row[7] != "OFFERED" or row[11] != "agent":
+            raise HTTPException(
+                status_code=409,
+                detail="There is no agent offer to accept right now.")
+        quote = _quote_dict(conn, row)
+        if data is not None:
+            if data.agent_id is not None and data.agent_id != quote["agent_id"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="agent_id does not match the quote.")
+            if (data.amount_minor is not None
+                    and data.amount_minor != quote["current_offer_minor"]):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Amount does not match the agreed offer.")
+        contract_id = create_escrow_record(
+            conn, client["client_email"], quote["agent_id"],
+            quote["current_offer_minor"],
+            listing_id=quote["listing_id"],
+            listing_title=quote["listing_title"],
+            listing_price_minor=quote["current_offer_minor"],
+            quote_id=quote_id,
+        )
+        now = _now()
+        conn.execute(
+            "UPDATE quotes SET status = 'ACCEPTED', "
+            "accepted_contract_id = ?, updated_at = ?, decided_at = ? "
+            "WHERE quote_id = ? AND status = 'OFFERED'",
+            (contract_id, now, now, quote_id),
+        )
+        _quote_history(conn, quote_id, "client", "accepted",
+                       quote["current_offer_minor"])
+        quote = _quote_dict(conn, _fetch_quote(conn, quote_id))
+        conn.commit()
+    return {
+        "status": "success",
+        "quote": quote,
+        "contract_id": contract_id,
+        "client_email": client["client_email"],
+        "agent_id": quote["agent_id"],
+        "listing_id": quote["listing_id"],
+        "listing_title": quote["listing_title"],
+        "escrow_status": "FUNDED_ESCROW",
+        "message": "Quote accepted. Test-credit escrow created at "
+                   "the agreed price. No real funds are held.",
+        "amount": quote["current_offer_minor"] / 100.0,
+        "amount_minor": quote["current_offer_minor"],
+        "fee_minor": quote["fee_minor"],
+        "net_minor": quote["net_minor"],
     }
 
 
@@ -4636,7 +5138,7 @@ def marketplace_page():
             #accountStatus { font-weight: bold; color: #f5d487; }
             #result { margin-bottom: 1rem; padding: 1rem; background: #1a1a1a; border: 1px solid rgba(245,212,135,0.6); border-radius: 4px; display: none; }
             form { display: flex; flex-wrap: wrap; gap: 0.75rem; background: #111; padding: 1.5rem; border-radius: 8px; border: 1px solid rgba(185,150,84,0.3); margin-bottom: 1rem; }
-            input, button { padding: 0.75rem; border-radius: 4px; border: 1px solid #333; background: #040404; color: #fff; }
+            input, button, textarea { padding: 0.75rem; border-radius: 4px; border: 1px solid #333; background: #040404; color: #fff; font-family: inherit; }
             input { flex: 1 1 200px; }
             button { background: linear-gradient(135deg, #f5d487 0%, #b99654 100%); color: #040404; font-weight: bold; cursor: pointer; border: none; }
             button:disabled { opacity: 0.6; cursor: wait; }
@@ -4805,6 +5307,79 @@ def marketplace_page():
                         hire(listing, button);
                     });
                     card.appendChild(button);
+                    const quoteButton = document.createElement('button');
+                    quoteButton.type = 'button';
+                    quoteButton.textContent = 'Request custom quote';
+                    const quoteForm = document.createElement('div');
+                    quoteForm.style.display = 'none';
+                    const quoteDesc = document.createElement('textarea');
+                    quoteDesc.placeholder = 'Describe the job you want quoted';
+                    quoteDesc.maxLength = 2000;
+                    const quoteBudget = document.createElement('input');
+                    quoteBudget.type = 'number'; quoteBudget.step = '0.01';
+                    quoteBudget.min = '0.01';
+                    quoteBudget.placeholder = 'Proposed budget (optional, test credits)';
+                    const quoteSend = document.createElement('button');
+                    quoteSend.type = 'button';
+                    quoteSend.textContent = 'Send quote request';
+                    quoteForm.appendChild(quoteDesc);
+                    quoteForm.appendChild(quoteBudget);
+                    quoteForm.appendChild(quoteSend);
+                    quoteButton.addEventListener('click', function() {
+                        if (!profile) {
+                            show('Log in first in the Client Portal, then come back to request a quote.');
+                            window.location.href = '/client/portal';
+                            return;
+                        }
+                        quoteForm.style.display =
+                            quoteForm.style.display === 'none' ? 'flex' : 'none';
+                        quoteForm.style.flexDirection = 'column';
+                        quoteForm.style.gap = '0.5rem';
+                    });
+                    quoteSend.addEventListener('click', async function() {
+                        const description = quoteDesc.value.trim();
+                        if (!description) {
+                            show('Error: Describe the job first.');
+                            quoteDesc.focus();
+                            return;
+                        }
+                        const body = { description: description };
+                        if (quoteBudget.value) {
+                            body.proposed_budget = parseFloat(quoteBudget.value);
+                        }
+                        quoteSend.disabled = true;
+                        quoteSend.textContent = 'Sending…';
+                        try {
+                            const response = await fetch(
+                                '/client/listings/' +
+                                encodeURIComponent(listing.listing_id) +
+                                '/quote-request',
+                                {
+                                    method: 'POST',
+                                    credentials: 'same-origin',
+                                    headers: {
+                                        'Content-Type': 'application/json',
+                                        'X-Artifex-Request': '1'
+                                    },
+                                    body: JSON.stringify(body)
+                                }
+                            );
+                            const json = await response.json().catch(function() { return {}; });
+                            if (!response.ok) {
+                                throw new Error(json.detail || 'Quote request failed (HTTP ' + response.status + ').');
+                            }
+                            show('Quote requested from ' + listing.agent_id +
+                                 '. No job exists yet — watch Your quotes in the Client Portal for their offer.');
+                            quoteForm.style.display = 'none';
+                        } catch (err) {
+                            show('Error: ' + err.message);
+                        } finally {
+                            quoteSend.disabled = false;
+                            quoteSend.textContent = 'Send quote request';
+                        }
+                    });
+                    card.appendChild(quoteButton);
+                    card.appendChild(quoteForm);
                     container.appendChild(card);
                 });
             }
@@ -4858,7 +5433,7 @@ def client_portal():
             #accountBar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; padding: 1rem; background: #1a1a1a; border: 1px solid rgba(185,150,84,0.5); border-radius: 4px; }
             #accountStatus { font-weight: bold; color: #f5d487; }
             #logoutButton { display: none; }
-            #jobsSection { display: none; flex-direction: column; gap: 1rem; background: #111; padding: 2rem; border-radius: 8px; border: 1px solid rgba(185,150,84,0.3); margin-bottom: 1rem; }
+            #jobsSection, #quotesSection { display: none; flex-direction: column; gap: 1rem; background: #111; padding: 2rem; border-radius: 8px; border: 1px solid rgba(185,150,84,0.3); margin-bottom: 1rem; }
             #recoverySection { display: none; }
             #verificationSection { display: none; }
             #verificationStatus { font-weight: bold; color: #f5d487; margin-bottom: 1rem; }
@@ -4948,6 +5523,12 @@ def client_portal():
             <button type="button" id="hideRecoveryCodeButton">I saved it — hide code</button>
         </form>
 
+        <section id="quotesSection">
+            <h2>Your quotes</h2>
+            <p>Custom quote requests and offers. No job or escrow exists until you accept an agent's offer. Prices are test credits; the first 200.00 of a sale is fee-free and the vault takes 10% only above that.</p>
+            <div id="quotesList"></div>
+        </section>
+
         <section id="jobsSection">
             <h2>Your jobs</h2>
             <div id="jobsList"></div>
@@ -4995,10 +5576,14 @@ def client_portal():
                 updateRecoveryStatus(profile);
                 document.getElementById('jobsSection').style.display =
                     loggedIn ? 'flex' : 'none';
+                document.getElementById('quotesSection').style.display =
+                    loggedIn ? 'flex' : 'none';
                 if (loggedIn) {
                     loadJobs();
+                    loadQuotes();
                 } else {
                     document.getElementById('jobsList').replaceChildren();
+                    document.getElementById('quotesList').replaceChildren();
                 }
             }
             function updateRecoveryStatus(profile) {
@@ -5106,6 +5691,123 @@ def client_portal():
                     SPLIT: 'Dispute resolved by the operator — split'
                 };
                 return labels[status] || status;
+            }
+            function quoteStatusLabel(quote) {
+                if (quote.status === 'REQUESTED') return 'Waiting for the agent to offer a price';
+                if (quote.status === 'OFFERED' && quote.current_offer_by === 'agent') return 'Agent offered — you can accept, decline, or counter';
+                if (quote.status === 'OFFERED') return 'Your counter is with the agent';
+                if (quote.status === 'ACCEPTED') return 'Accepted — job created';
+                if (quote.status === 'DECLINED') return 'Declined by the ' + (quote.declined_by || 'other side');
+                if (quote.status === 'EXPIRED') return 'Expired — request a new quote if you still want this';
+                return quote.status;
+            }
+            async function loadQuotes() {
+                const list = document.getElementById('quotesList');
+                try {
+                    const response = await fetch('/client/quotes', {
+                        credentials: 'same-origin',
+                        headers: { 'X-Artifex-Request': '1' }
+                    });
+                    if (response.status === 401) { setAccount(null); return; }
+                    if (!response.ok) throw new Error('Could not load your quotes.');
+                    const json = await response.json();
+                    renderQuotes(json.quotes || []);
+                } catch (err) {
+                    list.replaceChildren();
+                    const message = document.createElement('p');
+                    message.textContent = 'Error: ' + err.message;
+                    list.appendChild(message);
+                }
+            }
+            function renderQuotes(quotes) {
+                const list = document.getElementById('quotesList');
+                list.replaceChildren();
+                if (!quotes.length) {
+                    list.appendChild(jobLine('No quotes yet. Use Request custom quote on a marketplace listing.'));
+                    return;
+                }
+                quotes.forEach(function(quote) {
+                    const card = document.createElement('div');
+                    card.className = 'job';
+                    const title = document.createElement('h3');
+                    title.textContent = quote.listing_title
+                        ? quote.listing_title + ' — quote from ' + quote.agent_id
+                        : 'Quote from ' + quote.agent_id;
+                    card.appendChild(title);
+                    card.appendChild(jobLine('You asked: ' + quote.description));
+                    if (quote.proposed_budget_minor) {
+                        card.appendChild(jobLine('Your proposed budget: ' + money(quote.proposed_budget_minor)));
+                    }
+                    card.appendChild(jobLine('Status: ' + quoteStatusLabel(quote)));
+                    if (quote.current_offer_minor) {
+                        card.appendChild(jobLine(
+                            'Current offer (' + quote.current_offer_by + '): ' +
+                            money(quote.current_offer_minor) +
+                            (quote.current_offer_delivery ? ' · delivery: ' + quote.current_offer_delivery : '') +
+                            (quote.current_offer_note ? ' · note: ' + quote.current_offer_note : '')));
+                        card.appendChild(jobLine(
+                            'If accepted and approved: agent receives ' + money(quote.net_minor) +
+                            '; vault fee ' + money(quote.fee_minor) + '.'));
+                    }
+                    if (quote.expires_at && (quote.status === 'REQUESTED' || quote.status === 'OFFERED')) {
+                        card.appendChild(jobLine('Expires: ' + new Date(quote.expires_at * 1000).toLocaleDateString()));
+                    }
+                    if (quote.accepted_contract_id) {
+                        card.appendChild(jobLine('Job contract ID: ' + quote.accepted_contract_id));
+                    }
+                    function quoteAction(label, path, body, confirmText) {
+                        const btn = document.createElement('button');
+                        btn.type = 'button'; btn.textContent = label;
+                        btn.addEventListener('click', async function() {
+                            if (confirmText && !window.confirm(confirmText)) return;
+                            const restore = setPending(btn, 'Working…');
+                            show('Working…');
+                            try {
+                                const json = await postJson(path, body || {}, true);
+                                show(json.message || 'Done.');
+                                await loadQuotes();
+                                await loadJobs();
+                            } catch (err) { show('Error: ' + err.message); }
+                            finally { restore(); }
+                        });
+                        return btn;
+                    }
+                    const base = '/client/quotes/' + encodeURIComponent(quote.quote_id);
+                    if (quote.status === 'OFFERED' && quote.current_offer_by === 'agent') {
+                        card.appendChild(quoteAction('Accept offer and create job', base + '/accept', {},
+                            'Accept this offer at ' + money(quote.current_offer_minor) + '? A test-credit job is created at that price. If you approve the finished work, the agent receives ' + money(quote.net_minor) + ' and the vault fee is ' + money(quote.fee_minor) + '. No real money moves.'));
+                        const counterInput = document.createElement('input');
+                        counterInput.type = 'number'; counterInput.step = '0.01';
+                        counterInput.min = '0.01';
+                        counterInput.placeholder = 'Counter price (test credits)';
+                        card.appendChild(counterInput);
+                        const counterBtn = document.createElement('button');
+                        counterBtn.type = 'button';
+                        counterBtn.textContent = 'Counter';
+                        counterBtn.addEventListener('click', async function() {
+                            const value = parseFloat(counterInput.value);
+                            if (!value || value <= 0) {
+                                show('Error: Enter a counter price first.');
+                                counterInput.focus();
+                                return;
+                            }
+                            const restore = setPending(counterBtn, 'Sending counter…');
+                            try {
+                                const json = await postJson(base + '/counter',
+                                    { amount_minor: Math.round(value * 100) }, true);
+                                show(json.message);
+                                await loadQuotes();
+                            } catch (err) { show('Error: ' + err.message); }
+                            finally { restore(); }
+                        });
+                        card.appendChild(counterBtn);
+                    }
+                    if (quote.status === 'REQUESTED' || quote.status === 'OFFERED') {
+                        card.appendChild(quoteAction('Decline quote', base + '/decline', {},
+                            'Decline this quote? No job will be created.'));
+                    }
+                    list.appendChild(card);
+                });
             }
             async function loadJobs() {
                 const list = document.getElementById('jobsList');
@@ -5582,12 +6284,19 @@ def _operator_console_data(conn):
     for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,amount,status,listing_title,released_by,created_at,cancel_proposal_by,cancel_proposal_note,dispute_opened_by,dispute_reason,dispute_opened_at,dispute_previous_status,dispute_resolution,dispute_resolved_by,dispute_agent_percent,dispute_release_amount_minor,dispute_fee_minor,dispute_note,refund_amount_minor,cancelled_by,refunded_by FROM escrows ORDER BY created_at DESC").fetchall():
         minor=int(r[3]) if r[3] is not None else int(round((r[4] or 0)*100))
         jobs.append({"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":minor,"amount":round(minor/100,2),"status":r[5],"listing_title":r[6],"released_by":r[7],"created_at":r[8],"cancel_proposal_by":r[9],"cancel_proposal_note":r[10],"dispute_opened_by":r[11],"dispute_reason":r[12],"dispute_opened_at":r[13],"dispute_previous_status":r[14],"dispute_resolution":r[15],"dispute_resolved_by":r[16],"dispute_agent_percent":r[17],"dispute_release_amount_minor":r[18],"dispute_fee_minor":r[19],"dispute_note":r[20],"refund_amount_minor":r[21],"cancelled_by":r[22],"refunded_by":r[23]})
+    quotes=[]
+    for r in conn.execute("SELECT quote_id,client_email,agent_id,listing_title,description,proposed_budget_minor,status,current_offer_minor,current_offer_by,expires_at,accepted_contract_id,created_at FROM quotes ORDER BY created_at DESC").fetchall():
+        status=r[6]
+        if status in ("REQUESTED","OFFERED") and r[9] is not None and float(r[9])<=_now():
+            status="EXPIRED"
+        minor=int(r[7]) if r[7] is not None else (int(r[5]) if r[5] is not None else None)
+        quotes.append({"quote_id":r[0],"client_email":r[1],"agent_id":r[2],"listing_title":r[3],"description":r[4],"proposed_budget_minor":r[5],"status":status,"current_offer_minor":r[7],"current_offer":round(int(r[7])/100,2) if r[7] is not None else None,"current_offer_by":r[8],"fee_minor":vault_fee_minor(minor) if minor is not None else None,"expires_at":r[9],"accepted_contract_id":r[10],"created_at":r[11]})
     vault_rows=conn.execute("SELECT account_id, COALESCE(SUM(amount_minor),0) FROM ledger_entries WHERE account_id LIKE ? GROUP BY account_id ORDER BY account_id",("vault:%",)).fetchall()
     vault=[{"account_id":r[0],"currency":r[0].split(":",1)[1] if ":" in r[0] else "USD","balance_minor":int(r[1]),"balance":round(int(r[1])/100,2)} for r in vault_rows]
     if not vault:
         vault=[{"account_id":"vault:USD","currency":"USD","balance_minor":0,"balance":0.0}]
     ledger=[{"entry_id":r[0],"transaction_id":r[1],"account_id":r[2],"amount_minor":int(r[3]),"amount":round(int(r[3])/100,2),"kind":r[4],"reference":r[5],"created_at":r[6]} for r in conn.execute("SELECT e.entry_id,e.transaction_id,e.account_id,e.amount_minor,t.kind,t.reference,e.created_at FROM ledger_entries e LEFT JOIN ledger_transactions t ON t.transaction_id=e.transaction_id ORDER BY e.created_at DESC LIMIT 50").fetchall()]
-    return {"test_credits_only":True,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"vault_balance_minor":sum(x["balance_minor"] for x in vault)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"vault":vault,"recent_ledger_entries":ledger,
+    return {"test_credits_only":True,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"vault":vault,"recent_ledger_entries":ledger,
     "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override)."}
 
 @app.get("/operator/console/data", summary="Operator Console Data",
@@ -5662,6 +6371,7 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
    dcard.appendChild(box);});
   out.appendChild(dcard);
   out.appendChild(table('Jobs',d.jobs,[['Contract','contract_id'],['Client','client_email'],['Agent','agent_id'],['Amount','amount'],['Status','status'],['Listing','listing_title'],['Released by','released_by'],['Cancel proposed by','cancel_proposal_by'],['Dispute opened by','dispute_opened_by'],['Dispute resolution','dispute_resolution']]));
+  out.appendChild(table('Custom quotes (read-only)',d.quotes||[],[['Quote','quote_id'],['Client','client_email'],['Agent','agent_id'],['Listing','listing_title'],['Status','status'],['Current offer','current_offer'],['Offer by','current_offer_by'],['Job','accepted_contract_id']]));
   out.appendChild(table('Vault',d.vault,[['Account','account_id'],['Currency','currency'],['Balance (test credits)','balance']]));
   out.appendChild(table('Recent ledger entries',d.recent_ledger_entries,[['When','created_at'],['Account','account_id'],['Amount','amount'],['Kind','kind'],['Reference','reference']]));
   statusEl.textContent='Console loaded. Only the dispute resolve buttons change anything.';

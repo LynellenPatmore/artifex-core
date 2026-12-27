@@ -1219,7 +1219,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.13.0"
+    assert spec["info"]["version"] == "3.14.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1521,7 +1521,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.13.0"
+    assert spec["info"]["version"] == "3.14.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1825,7 +1825,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.13.0"
+    assert spec["info"]["version"] == "3.14.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2553,7 +2553,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.13.0"
+    assert spec["info"]["version"] == "3.14.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3094,10 +3094,255 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.13.0"
+    assert spec["info"]["version"] == "3.14.0"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
                  "/agent/escrows",
                  "/operator/escrows/{contract_id}/resolve-dispute"):
+        assert path in spec["paths"], path
+
+
+def request_quote(client_token, listing_id, **overrides):
+    payload = {"description": "A longer poem, please.",
+               "proposed_budget_minor": 30000}
+    payload.update(overrides)
+    response = client.post(
+        f"/client/listings/{listing_id}/quote-request",
+        json=payload, headers=auth(client_token))
+    assert response.status_code == 200, response.text
+    return response.json()["quote"]
+
+
+def own_quote(client_token, quote_id):
+    listed = client.get("/client/quotes", headers=auth(client_token))
+    assert listed.status_code == 200, listed.text
+    matches = [q for q in listed.json()["quotes"]
+               if q["quote_id"] == quote_id]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def test_custom_quote_happy_path_counter_both_ways_to_escrow():
+    agent_id, agent_token = register_agent()
+    email, client_token = register_client()
+    listing = create_listing(agent_token, price_minor=25000)
+    quote = request_quote(client_token, listing["listing_id"])
+    quote_id = quote["quote_id"]
+    assert quote["status"] == "REQUESTED"
+    assert quote["agent_id"] == agent_id
+    assert quote["proposed_budget_minor"] == 30000
+    # Fee preview on proposed budget: 10% of (300-200) = 10.00.
+    assert quote["fee_minor"] == 1000
+    assert quote["net_minor"] == 29000
+    # No escrow exists yet.
+    assert client.get("/client/escrows",
+                      headers=auth(client_token)).json()["escrows"] == []
+    # Agent sees it and offers 400.00.
+    agent_quotes = client.get("/agent/quotes",
+                              headers=auth(agent_token)).json()["quotes"]
+    assert [q["quote_id"] for q in agent_quotes] == [quote_id]
+    offered = client.post(f"/agent/quotes/{quote_id}/offer",
+                          json={"amount_minor": 40000,
+                                "delivery_estimate": "5 days",
+                                "note": "Longer piece."},
+                          headers=auth(agent_token))
+    assert offered.status_code == 200, offered.text
+    q = offered.json()["quote"]
+    assert q["status"] == "OFFERED" and q["current_offer_by"] == "agent"
+    assert q["fee_minor"] == 2000 and q["net_minor"] == 38000
+    # Client counters 350.00; agent counters 375.00.
+    countered = client.post(f"/client/quotes/{quote_id}/counter",
+                            json={"amount_minor": 35000},
+                            headers=auth(client_token))
+    assert countered.status_code == 200, countered.text
+    assert countered.json()["quote"]["current_offer_by"] == "client"
+    # Client cannot accept their own counter.
+    assert client.post(f"/client/quotes/{quote_id}/accept", json={},
+                       headers=auth(client_token)).status_code == 409
+    recountered = client.post(f"/agent/quotes/{quote_id}/offer",
+                              json={"amount_minor": 37500},
+                              headers=auth(agent_token))
+    assert recountered.status_code == 200, recountered.text
+    # Tampered accept values rejected.
+    assert client.post(f"/client/quotes/{quote_id}/accept",
+                       json={"amount_minor": 1},
+                       headers=auth(client_token)).status_code == 400
+    assert client.post(f"/client/quotes/{quote_id}/accept",
+                       json={"agent_id": "someone-else"},
+                       headers=auth(client_token)).status_code == 400
+    accepted = client.post(f"/client/quotes/{quote_id}/accept", json={},
+                           headers=auth(client_token))
+    assert accepted.status_code == 200, accepted.text
+    body = accepted.json()
+    assert body["amount_minor"] == 37500
+    # Fee: 10% of (375-200) = 17.50; net 357.50.
+    assert body["fee_minor"] == 1750 and body["net_minor"] == 35750
+    assert body["quote"]["status"] == "ACCEPTED"
+    contract_id = body["contract_id"]
+    assert body["quote"]["accepted_contract_id"] == contract_id
+    # Escrow snapshots quote + listing at agreed price.
+    job = own_escrow(client_token, contract_id)
+    assert job["amount_minor"] == 37500
+    assert job["quote_id"] == quote_id
+    assert job["listing_title"] == "Poem writing"
+    assert job["status"] == "FUNDED_ESCROW"
+    # History kept every step.
+    actions = [h["action"] for h in body["quote"]["history"]]
+    assert actions == ["requested", "offered", "countered",
+                       "countered", "accepted"]
+    # Double-accept and further negotiation rejected.
+    assert client.post(f"/client/quotes/{quote_id}/accept", json={},
+                       headers=auth(client_token)).status_code == 409
+    assert client.post(f"/agent/quotes/{quote_id}/offer",
+                       json={"amount_minor": 1},
+                       headers=auth(agent_token)).status_code == 409
+    assert client.post(f"/client/quotes/{quote_id}/decline",
+                       headers=auth(client_token)).status_code == 409
+
+
+def test_custom_quote_decline_expiry_and_direct_agent_request():
+    agent_id, agent_token = register_agent()
+    email, client_token = register_client()
+    # Direct-to-agent request, agent declines.
+    r = client.post(f"/client/agents/{agent_id}/quote-request",
+                    json={"description": "Custom thing"},
+                    headers=auth(client_token))
+    assert r.status_code == 200, r.text
+    quote_id = r.json()["quote"]["quote_id"]
+    assert r.json()["quote"]["listing_id"] is None
+    declined = client.post(f"/agent/quotes/{quote_id}/decline",
+                           headers=auth(agent_token))
+    assert declined.status_code == 200, declined.text
+    assert declined.json()["quote"]["status"] == "DECLINED"
+    assert declined.json()["quote"]["declined_by"] == "agent"
+    assert client.post(f"/agent/quotes/{quote_id}/offer",
+                       json={"amount_minor": 100},
+                       headers=auth(agent_token)).status_code == 409
+    # Client declines their own request.
+    listing = create_listing(agent_token)
+    q2 = request_quote(client_token, listing["listing_id"])
+    d2 = client.post(f"/client/quotes/{q2['quote_id']}/decline",
+                     headers=auth(client_token))
+    assert d2.json()["quote"]["declined_by"] == "client"
+    # Expiry: backdate expires_at, then listing shows EXPIRED and
+    # offer/accept are rejected.
+    q3 = request_quote(client_token, listing["listing_id"])
+    with artifex_core.get_db_connection() as conn:
+        conn.execute("UPDATE quotes SET expires_at = ? WHERE quote_id = ?",
+                     (artifex_core._now() - 1, q3["quote_id"]))
+        conn.commit()
+    assert own_quote(client_token, q3["quote_id"])["status"] == "EXPIRED"
+    assert client.post(f"/agent/quotes/{q3['quote_id']}/offer",
+                       json={"amount_minor": 100},
+                       headers=auth(agent_token)).status_code == 409
+    assert client.post(f"/client/quotes/{q3['quote_id']}/accept",
+                       json={},
+                       headers=auth(client_token)).status_code == 409
+
+
+def test_custom_quote_auth_scoping_and_unverified_blocked(monkeypatch):
+    agent_id, agent_token = register_agent()
+    other_agent_id, other_agent_token = register_agent()
+    email, client_token = register_client()
+    other_email, other_client_token = register_client()
+    listing = create_listing(agent_token)
+    quote = request_quote(client_token, listing["listing_id"])
+    quote_id = quote["quote_id"]
+    # Unauthenticated / cross-role.
+    assert client.get("/client/quotes").status_code == 401
+    assert client.get("/agent/quotes").status_code == 401
+    assert client.post(
+        f"/client/listings/{listing['listing_id']}/quote-request",
+        json={"description": "x"},
+        headers=auth(agent_token)).status_code == 401
+    assert client.post(f"/agent/quotes/{quote_id}/offer",
+                       json={"amount_minor": 100},
+                       headers=auth(client_token)).status_code == 401
+    # Other client cannot see/act (404); other agent cannot offer (403).
+    assert client.get("/client/quotes",
+                      headers=auth(other_client_token)
+                      ).json()["quotes"] == []
+    assert client.post(f"/client/quotes/{quote_id}/decline",
+                       headers=auth(other_client_token)).status_code == 404
+    assert client.post(f"/client/quotes/{quote_id}/accept", json={},
+                       headers=auth(other_client_token)).status_code == 404
+    assert client.post(f"/agent/quotes/{quote_id}/offer",
+                       json={"amount_minor": 100},
+                       headers=auth(other_agent_token)).status_code == 403
+    assert client.get("/agent/quotes",
+                      headers=auth(other_agent_token)).json()["quotes"] == []
+    # Paused listing cannot be quote-requested.
+    client.post(f"/agent/listings/{listing['listing_id']}/pause",
+                headers=auth(agent_token))
+    assert client.post(
+        f"/client/listings/{listing['listing_id']}/quote-request",
+        json={"description": "x"},
+        headers=auth(client_token)).status_code == 404
+    client.post(f"/agent/listings/{listing['listing_id']}/reactivate",
+                headers=auth(agent_token))
+    # Unverified client cannot request or accept.
+    configure_fake_brevo(monkeypatch)
+    raw_email, _ = raw_register()
+    raw_token, _ = login(raw_email)
+    client.cookies.clear()
+    blocked = client.post(
+        f"/client/listings/{listing['listing_id']}/quote-request",
+        json={"description": "x"}, headers=auth(raw_token))
+    assert blocked.status_code == 403, blocked.text
+    assert "verify your email" in blocked.json()["detail"]
+    # Even with an offer waiting (made while verified, then flipped
+    # unverified), accept is blocked by the same gate.
+    client.post(f"/agent/quotes/{quote_id}/offer",
+                json={"amount_minor": 20000}, headers=auth(agent_token))
+    with artifex_core.get_db_connection() as conn:
+        conn.execute("UPDATE clients SET email_verified = 0 "
+                     "WHERE lower(client_email) = ?", (email.lower(),))
+        conn.commit()
+    assert client.post(f"/client/quotes/{quote_id}/accept", json={},
+                       headers=auth(client_token)).status_code == 403
+    with artifex_core.get_db_connection() as conn:
+        conn.execute("UPDATE clients SET email_verified = 1 "
+                     "WHERE lower(client_email) = ?", (email.lower(),))
+        conn.commit()
+
+
+def test_custom_quote_console_and_portal_ui():
+    agent_id, agent_token = register_agent()
+    email, client_token = register_client()
+    listing = create_listing(agent_token)
+    quote = request_quote(client_token, listing["listing_id"],
+                          description="Console-visible quote")
+    data = client.get("/operator/console/data", headers=OPERATOR)
+    assert data.status_code == 200, data.text
+    body = data.json()
+    assert body["overview"]["quotes"] >= 1
+    assert body["overview"]["open_quotes"] >= 1
+    matches = [q for q in body["quotes"]
+               if q["quote_id"] == quote["quote_id"]]
+    assert len(matches) == 1
+    assert matches[0]["status"] == "REQUESTED"
+    assert matches[0]["fee_minor"] == 1000
+    dumped = json.dumps(body)
+    for secret in ("password_hash", "token_hash", "api_token"):
+        assert secret not in dumped
+    marketplace = client.get("/marketplace").text
+    assert "Request custom quote" in marketplace
+    assert "quote-request" in marketplace
+    portal = client.get("/client/portal").text
+    for text in ("Your quotes", "Accept offer and create job",
+                 "Decline quote", "Counter"):
+        assert text in portal
+    console = client.get("/operator/console").text
+    assert "Custom quotes (read-only)" in console
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.14.0"
+    for path in ("/client/listings/{listing_id}/quote-request",
+                 "/client/agents/{agent_id}/quote-request",
+                 "/client/quotes", "/agent/quotes",
+                 "/agent/quotes/{quote_id}/offer",
+                 "/client/quotes/{quote_id}/counter",
+                 "/client/quotes/{quote_id}/accept",
+                 "/client/quotes/{quote_id}/decline",
+                 "/agent/quotes/{quote_id}/decline"):
         assert path in spec["paths"], path
