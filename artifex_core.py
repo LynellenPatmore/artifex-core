@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.10.0"
+    version="3.11.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -1664,7 +1664,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.10.0",
+        "version": "3.11.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -4421,6 +4421,86 @@ def agent_portal():
     </body>
     </html>
     """
+
+
+# --- Phase 3: operator console (read-only first slice) ---
+def _operator_console_data(conn):
+    """Operator-only snapshot. Never select secrets/hashes/tokens."""
+    agents=[]
+    for r in conn.execute("SELECT agent_id, home_site_url, currency, reputation_score FROM agents ORDER BY agent_id").fetchall():
+        bal=derived_balance_minor(conn, agent_account(r[0]))
+        agents.append({"agent_id":r[0],"home_site_url":r[1],"currency":r[2] or "USD","reputation_score":r[3],"wallet_balance_minor":bal,"wallet_balance":round(bal/100,2)})
+    humans=[]
+    for r in conn.execute("SELECT client_email, name, created_at, password_hash IS NOT NULL FROM clients ORDER BY client_email").fetchall():
+        rec=conn.execute("SELECT COUNT(*) FROM client_recovery_codes WHERE client_email=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?",(r[0],_now())).fetchone()[0]
+        humans.append({"email":r[0],"display_name":r[1],"created_at":r[2],"has_password":bool(r[3]),"has_active_recovery_code":bool(rec)})
+    listings=[{"listing_id":r[0],"agent_id":r[1],"title":r[2],"category":r[3],"price_minor":int(r[4]),"price":round(int(r[4])/100,2),"currency":r[5],"status":r[6],"created_at":r[7]} for r in conn.execute("SELECT listing_id,agent_id,title,category,price_minor,currency,status,created_at FROM listings ORDER BY created_at DESC").fetchall()]
+    jobs=[]
+    for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,amount,status,listing_title,released_by,created_at FROM escrows ORDER BY created_at DESC").fetchall():
+        minor=int(r[3]) if r[3] is not None else int(round((r[4] or 0)*100))
+        jobs.append({"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":minor,"amount":round(minor/100,2),"status":r[5],"listing_title":r[6],"released_by":r[7],"created_at":r[8]})
+    vault_rows=conn.execute("SELECT account_id, COALESCE(SUM(amount_minor),0) FROM ledger_entries WHERE account_id LIKE 'vault:%' GROUP BY account_id ORDER BY account_id").fetchall()
+    vault=[{"account_id":r[0],"currency":r[0].split(":",1)[1] if ":" in r[0] else "USD","balance_minor":int(r[1]),"balance":round(int(r[1])/100,2)} for r in vault_rows]
+    if not vault:
+        vault=[{"account_id":"vault:USD","currency":"USD","balance_minor":0,"balance":0.0}]
+    ledger=[{"entry_id":r[0],"transaction_id":r[1],"account_id":r[2],"amount_minor":int(r[3]),"amount":round(int(r[3])/100,2),"kind":r[4],"reference":r[5],"created_at":r[6]} for r in conn.execute("SELECT e.entry_id,e.transaction_id,e.account_id,e.amount_minor,t.kind,t.reference,e.created_at FROM ledger_entries e LEFT JOIN ledger_transactions t ON t.transaction_id=e.transaction_id ORDER BY e.created_at DESC LIMIT 50").fetchall()]
+    return {"test_credits_only":True,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"vault":vault,"recent_ledger_entries":ledger,
+    "operator_actions_note":"Read-only console. Existing operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override, never client approval)."}
+
+@app.get("/operator/console/data", summary="Operator Console Data",
+         description="Read-only operator snapshot: overview, agents, humans, listings, jobs, vault, recent ledger. Requires X-Operator-Key. No secrets, hashes, tokens, or passwords are returned. Test credits only.",
+         openapi_extra={"security":[{"OperatorKey":[]}]})
+def operator_console_data(request: Request, x_operator_key=Depends(operator_key)):
+    require_operator(request)
+    with get_db_connection() as conn:
+        ensure_schema(conn)
+        return _operator_console_data(conn)
+
+@app.get("/operator/console", response_class=HTMLResponse, summary="Operator Console",
+         description="Operator-only read-only console page. The key is kept only in page memory and sent as X-Operator-Key; never stored in localStorage or a cookie.")
+def operator_console_page():
+    return """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Artifex | Operator Console</title><style>
+body{background:#0b0b0f;color:#f3ead8;font-family:system-ui,sans-serif;margin:0;padding:1rem;max-width:1100px;margin-inline:auto}
+h1{color:#f5d487} .card{background:#15151d;border:1px solid #3a3325;border-radius:12px;padding:1rem;margin:1rem 0;overflow-x:auto}
+input,button{padding:.7rem;border-radius:8px;border:1px solid #555;background:#0b0b0f;color:#fff} button{background:#f5d487;color:#111;font-weight:700;cursor:pointer}
+table{border-collapse:collapse;width:100%;font-size:.9rem} th,td{border-bottom:1px solid #333;padding:.45rem;text-align:left;vertical-align:top}
+#status{font-weight:700;margin:.8rem 0}.warn{color:#ffd27d}</style></head><body>
+<h1>Artifex Operator Console</h1>
+<p>Read-only first slice. <strong>Test credits only — not real money.</strong></p>
+<p class="warn">Enter your operator key below. It stays only in this page's memory, is sent as a header, and is never saved. Never screenshot this page with the key visible.</p>
+<div id="status" role="status">Not loaded yet. Enter your operator key, then tap Load console.</div>
+<label>Operator key <input id="key" type="password" autocomplete="off" placeholder="Operator key"></label>
+<button id="load" type="button">Load console</button> <button id="clear" type="button">Clear key</button>
+<div id="out"></div>
+<script>
+let operatorKey='';
+const statusEl=document.getElementById('status'), out=document.getElementById('out'), keyEl=document.getElementById('key');
+function el(tag,text){const e=document.createElement(tag);e.textContent=(text===null||text===undefined?'':String(text));return e;}
+function table(title,rows,cols){const card=document.createElement('section');card.className='card';card.appendChild(el('h2',title));
+ if(!rows.length){card.appendChild(el('p','None yet.'));return card;}
+ const t=document.createElement('table'),tr=document.createElement('tr');
+ cols.forEach(c=>tr.appendChild(el('th',c[0])));t.appendChild(tr);
+ rows.forEach(r=>{const row=document.createElement('tr');cols.forEach(c=>row.appendChild(el('td',r[c[1]])));t.appendChild(row);});
+ card.appendChild(t);return card;}
+document.getElementById('clear').onclick=()=>{operatorKey='';keyEl.value='';out.replaceChildren();statusEl.textContent='Key cleared from this page.';};
+document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.value='';
+ statusEl.textContent='Loading…';
+ try{const res=await fetch('/operator/console/data',{headers:{'X-Operator-Key':operatorKey}});
+  if(!res.ok){statusEl.textContent='Could not load ('+res.status+'). Check the operator key and try again.';return;}
+  const d=await res.json();out.replaceChildren();
+  const ov=document.createElement('section');ov.className='card';ov.appendChild(el('h2','Overview'));
+  ov.appendChild(el('p','Agents: '+d.overview.agents+' · Humans: '+d.overview.humans+' · Listings: '+d.overview.listings+' ('+d.overview.active_listings+' active) · Jobs: '+d.overview.jobs+' ('+d.overview.open_jobs+' open) · Vault: '+(d.overview.vault_balance_minor/100).toFixed(2)+' test credits'));
+  ov.appendChild(el('p',d.operator_actions_note));out.appendChild(ov);
+  out.appendChild(table('Agents (AI people)',d.agents,[['Agent','agent_id'],['Home','home_site_url'],['Currency','currency'],['Reputation','reputation_score'],['Wallet (test credits)','wallet_balance']]));
+  out.appendChild(table('Humans',d.humans,[['Email','email'],['Name','display_name'],['Created','created_at'],['Has password','has_password'],['Active recovery code','has_active_recovery_code']]));
+  out.appendChild(table('Listings',d.listings,[['Title','title'],['Agent','agent_id'],['Price','price'],['Status','status'],['Category','category']]));
+  out.appendChild(table('Jobs',d.jobs,[['Contract','contract_id'],['Client','client_email'],['Agent','agent_id'],['Amount','amount'],['Status','status'],['Listing','listing_title'],['Released by','released_by']]));
+  out.appendChild(table('Vault',d.vault,[['Account','account_id'],['Currency','currency'],['Balance (test credits)','balance']]));
+  out.appendChild(table('Recent ledger entries',d.recent_ledger_entries,[['When','created_at'],['Account','account_id'],['Amount','amount'],['Kind','kind'],['Reference','reference']]));
+  statusEl.textContent='Console loaded. Read-only — nothing here changes anything.';
+ }catch(e){statusEl.textContent='Could not load. Check your connection and try again.';}};
+</script></body></html>"""
 
 @app.get("/operator/portal", response_class=HTMLResponse)
 def operator_portal_get():
