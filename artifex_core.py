@@ -27,7 +27,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.18.2"
+    version="3.19.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -1386,6 +1386,14 @@ def issue_and_send_verification_code(client_email: str, request=None):
 # no new dependency, form-encoded like Stripe's API expects, and
 # tests fake urllib.request.urlopen so no network/keys are needed.
 STRIPE_API_BASE = "https://api.stripe.com/v1"
+# Accounts v2 (Connect payout owners): Stripe rejects Accounts v1
+# creation for new Connect integrations, so payout-owner accounts
+# are created/linked/read via /v2/core/*. v2 requests are JSON and
+# MUST carry a Stripe-Version header. Charges/transfers/refunds
+# stay on v1; a v2 account id (acct_...) is a valid v1 transfer
+# destination once stripe_balance.stripe_transfers is active.
+STRIPE_API_V2_BASE = "https://api.stripe.com/v2"
+STRIPE_V2_VERSION = "2026-01-28.clover"
 
 
 def payments_enabled() -> bool:
@@ -1451,21 +1459,39 @@ def _flatten_stripe_params(params, prefix=""):
 
 
 def stripe_api_request(config, method, path, params=None,
-                       idempotency_key=None):
+                       idempotency_key=None, api_version="v1"):
     """One Stripe API call. Raises HTTPException(502) on any failure,
-    logging only the error type/status -- never keys or card data."""
-    data = urlencode(_flatten_stripe_params(params)).encode("utf-8")
+    logging only the error type/status -- never keys or card data.
+
+    v1: form-encoded. v2 (Accounts v2): JSON body, Stripe-Version
+    header required by Stripe; GET params go in the query string
+    with bracket notation (include[0]=...).
+    """
     headers = {
         "Authorization": f"Bearer {config['api_key']}",
-        "Content-Type": "application/x-www-form-urlencoded",
         "Accept": "application/json",
     }
+    if api_version == "v2":
+        headers["Stripe-Version"] = STRIPE_V2_VERSION
+        url = STRIPE_API_V2_BASE + path
+        if method == "GET":
+            query = urlencode(_flatten_stripe_params(params))
+            if query:
+                url += "?" + query
+            data = None
+        else:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(params or {}).encode("utf-8")
+    else:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        url = STRIPE_API_BASE + path
+        data = urlencode(_flatten_stripe_params(params)).encode("utf-8")
+        if method == "GET":
+            data = None
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
     request = urllib.request.Request(
-        STRIPE_API_BASE + path,
-        data=data if method != "GET" else None,
-        method=method, headers=headers)
+        url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(
                 request, timeout=config.get("timeout", 15)) as response:
@@ -1495,7 +1521,8 @@ def stripe_api_request(config, method, path, params=None,
         if stripe_code in ("platform_registration_required",
                            "connect_profile_not_submitted",
                            "connect_identity_not_verified",
-                           "account_create_activation_required"):
+                           "account_create_activation_required",
+                           "accounts_v2_access_blocked"):
             detail += (" The operator must enable/finish Stripe Connect "
                        "setup for the platform account in the Stripe "
                        "dashboard (test mode: Connect settings / "
@@ -2529,7 +2556,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.18.2",
+        "version": "3.19.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -6440,10 +6467,13 @@ def _payout_status_dict(row):
 def agent_payout_onboarding(data: PayoutOnboardingRequest,
                             request: Request,
                             authorization=Depends(agent_bearer_token)):
-    """Create/reuse the agent's Connect Express account + onboarding link.
+    """Create/reuse the agent's Accounts v2 payout account + link.
 
-    Test mode only. The payout owner completes identity/bank/tax
-    steps on Stripe's hosted page; Artifex never sees those details.
+    Test mode only. Recipient configuration only (separate charges
+    + transfers): dashboard=express, platform collects fees/losses
+    (required for recipient-only), stripe_transfers capability.
+    The payout owner completes identity/bank/tax steps on Stripe's
+    hosted page; Artifex never sees those details.
     """
     config = stripe_config()
     with get_db_connection() as conn:
@@ -6457,22 +6487,38 @@ def agent_payout_onboarding(data: PayoutOnboardingRequest,
         account_id = row[1] if row else None
         conn.commit()
     if not account_id:
-        account = stripe_api_request(config, "POST", "/accounts", {
-            "type": "express", "country": "US",
-            "email": data.payout_owner_email,
-            # Separate charges + transfers: payout owner only needs
-            # the transfers capability (recipient), not card_payments.
-            "capabilities": {"transfers": {"requested": True}},
+        account = stripe_api_request(config, "POST", "/core/accounts", {
+            "contact_email": data.payout_owner_email,
+            "display_name": f"Artifex agent {agent_id}",
+            "dashboard": "express",
+            "identity": {"country": "us"},
+            "defaults": {"responsibilities": {
+                "fees_collector": "application",
+                "losses_collector": "application"}},
+            # Recipient only: can receive transfers, cannot charge
+            # cards (no merchant configuration / card_payments).
+            "configuration": {"recipient": {"capabilities": {
+                "stripe_balance": {"stripe_transfers": {
+                    "requested": True}}}}},
             "metadata": {"agent_id": agent_id,
                          "artifex_mode": "stripe_test"},
-        }, idempotency_key=f"connect-account-v2:{agent_id}")
+            "include": ["configuration.recipient", "identity",
+                        "requirements"],
+        }, idempotency_key=f"connect-account-v3:{agent_id}",
+            api_version="v2")
         account_id = account.get("id")
     base = _public_base_url(request)
-    link = stripe_api_request(config, "POST", "/account_links", {
-        "account": account_id, "type": "account_onboarding",
-        "refresh_url": f"{base}/agent/portal?payout=refresh",
-        "return_url": f"{base}/agent/portal?payout=return",
-    })
+    link = stripe_api_request(config, "POST", "/core/account_links", {
+        "account": account_id,
+        "use_case": {
+            "type": "account_onboarding",
+            "account_onboarding": {
+                "configurations": ["recipient"],
+                "refresh_url": f"{base}/agent/portal?payout=refresh",
+                "return_url": f"{base}/agent/portal?payout=return",
+            },
+        },
+    }, api_version="v2")
     with get_db_connection() as conn:
         begin_write(conn, [agent_account(agent_id)])
         conn.execute(
@@ -6510,12 +6556,23 @@ def agent_payout_account(request: Request,
     if row and row[1] and payments_enabled():
         config = stripe_config()
         account = stripe_api_request(
-            config, "GET", f"/accounts/{row[1]}")
-        charges = 1 if account.get("charges_enabled") else 0
-        payouts = 1 if account.get("payouts_enabled") else 0
-        details = 1 if account.get("details_submitted") else 0
-        status = ("complete" if payouts and details
-                  else "onboarding_started")
+            config, "GET", f"/core/accounts/{row[1]}",
+            {"include": ["configuration.recipient", "requirements",
+                         "identity"]},
+            api_version="v2")
+        # v2: complete == stripe_transfers capability active.
+        # Recipient-only accounts cannot charge cards, so
+        # charges_enabled stays false by design.
+        capability = (((account.get("configuration") or {})
+                       .get("recipient") or {}).get("capabilities")
+                      or {}).get("stripe_balance") or {}
+        transfer_status = (capability.get("stripe_transfers")
+                           or {}).get("status")
+        active = transfer_status == "active"
+        charges = 0
+        payouts = 1 if active else 0
+        details = 1 if active else 0
+        status = "complete" if active else "onboarding_started"
         with get_db_connection() as conn:
             begin_write(conn, [agent_account(agent_id)])
             conn.execute(
