@@ -1219,7 +1219,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.16.0"
+    assert spec["info"]["version"] == "3.17.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1521,7 +1521,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.16.0"
+    assert spec["info"]["version"] == "3.17.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1825,7 +1825,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.16.0"
+    assert spec["info"]["version"] == "3.17.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2553,7 +2553,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.16.0"
+    assert spec["info"]["version"] == "3.17.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3094,7 +3094,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.16.0"
+    assert spec["info"]["version"] == "3.17.0"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3336,7 +3336,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.16.0"
+    assert spec["info"]["version"] == "3.17.0"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3477,7 +3477,7 @@ def test_operator_hide_excludes_review_and_author_notice():
     assert "No reviews yet" in client.get("/marketplace").text
     assert "Hide review" in client.get("/operator/console").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.16.0"
+    assert spec["info"]["version"] == "3.17.0"
     for path in ("/client/escrows/{contract_id}/review",
                  "/agents/{agent_id}/reviews",
                  "/listings/{listing_id}/reviews", "/agent/reviews",
@@ -3644,7 +3644,7 @@ def test_automated_flag_goes_to_operator_queue_without_auto_hide():
     assert "Listing reports needing your decision" in console
     assert "Hide listing" in console and "Unhide listing" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.16.0"
+    assert spec["info"]["version"] == "3.17.0"
     for path in ("/client/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/request-review",
@@ -3652,3 +3652,300 @@ def test_automated_flag_goes_to_operator_queue_without_auto_hide():
                  "/operator/listings/{listing_id}/hide",
                  "/operator/listings/{listing_id}/unhide"):
         assert path in spec["paths"], path
+
+
+# --- Phase 4a: Stripe TEST-mode payments (fake Stripe, no network) ---
+import hashlib as _hashlib
+import hmac as _hmac
+import time as _time
+from urllib.parse import parse_qsl as _parse_qsl
+
+
+class FakeStripeResponse:
+    def __init__(self, payload, status=200):
+        self._body = json.dumps(payload).encode()
+        self.status = status
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def configure_fake_stripe(monkeypatch, key="sk_test_fake123"):
+    calls = []
+
+    def fake_urlopen(request, timeout=None):
+        url = request.full_url
+        body = request.data.decode() if request.data else ""
+        params = dict(_parse_qsl(body))
+        calls.append({"url": url, "method": request.get_method(),
+                      "params": params, "body": body,
+                      "headers": dict(request.headers)})
+        if url.endswith("/checkout/sessions"):
+            return FakeStripeResponse(
+                {"id": "cs_test_fake", "url": "https://checkout.stripe.test/cs_test_fake"})
+        if url.endswith("/accounts"):
+            return FakeStripeResponse({"id": "acct_test_fake"})
+        if "/accounts/" in url:
+            return FakeStripeResponse(
+                {"id": "acct_test_fake", "charges_enabled": True,
+                 "payouts_enabled": True, "details_submitted": True})
+        if url.endswith("/account_links"):
+            return FakeStripeResponse(
+                {"url": "https://connect.stripe.test/onboard"})
+        if url.endswith("/transfers"):
+            return FakeStripeResponse({"id": "tr_test_fake"})
+        if url.endswith("/refunds"):
+            return FakeStripeResponse({"id": "re_test_fake"})
+        if "/payment_intents/" in url:
+            return FakeStripeResponse(
+                {"id": "pi_test_fake", "latest_charge": "ch_test_fake"})
+        return FakeStripeResponse({})
+
+    monkeypatch.setenv("ARTIFEX_PAYMENTS_ENABLED", "true")
+    monkeypatch.setenv("STRIPE_API_KEY", key)
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_test_fake")
+    monkeypatch.setattr(artifex_core.urllib.request, "urlopen", fake_urlopen)
+    return calls
+
+
+def make_listing(agent_id, token, price_minor):
+    return create_listing(token, price_minor=price_minor)["listing_id"]
+
+
+def stripe_webhook(contract_id, total_minor, event_id=None,
+                   secret="whsec_test_fake", paid=True):
+    event = {"id": event_id or f"evt_{uuid.uuid4().hex[:12]}",
+             "type": "checkout.session.completed",
+             "data": {"object": {
+                 "id": "cs_test_fake", "payment_status": "paid" if paid else "unpaid",
+                 "amount_total": total_minor,
+                 "payment_intent": "pi_test_fake",
+                 "client_reference_id": contract_id,
+                 "metadata": {"contract_id": contract_id}}}}
+    payload = json.dumps(event).encode()
+    ts = int(_time.time())
+    sig = _hmac.new(secret.encode(), f"{ts}.".encode() + payload,
+                    _hashlib.sha256).hexdigest()
+    return client.post("/stripe/webhook", content=payload, headers={
+        "Content-Type": "application/json",
+        "Stripe-Signature": f"t={ts},v1={sig}"})
+
+
+def test_payments_disabled_by_default_and_live_key_refused(monkeypatch):
+    monkeypatch.delenv("ARTIFEX_PAYMENTS_ENABLED", raising=False)
+    status = client.get("/payments/status")
+    assert status.json()["mode"] == "test_credits"
+    # Disabled: hire stays test-credit even with a live key present.
+    monkeypatch.setenv("STRIPE_API_KEY", "sk_live_should_never_be_used")
+    agent_id, token = register_agent()
+    listing_id = make_listing(agent_id, token, 1000)
+    email, ctoken = register_client()
+    hired = client.post(f"/client/listings/{listing_id}/hire",
+                        headers=auth(ctoken), json={})
+    assert hired.status_code == 200, hired.text
+    assert hired.json()["payment_mode"] == "test_credits"
+    assert hired.json()["escrow_status"] == "FUNDED_ESCROW"
+    # Enabled + live key: refused clearly, nothing created/charged.
+    calls = configure_fake_stripe(monkeypatch, key="sk_live_nope")
+    refused = client.post(f"/client/listings/{listing_id}/hire",
+                          headers=auth(ctoken), json={})
+    assert refused.status_code == 503
+    assert "LIVE" in refused.json()["detail"]
+    assert "sk_test_" in refused.json()["detail"]
+    assert calls == []
+    status = client.get("/payments/status")
+    assert status.json()["mode"] == "misconfigured"
+    assert "sk_live" not in status.text
+
+
+def test_processing_fee_math():
+    assert artifex_core.processing_fee_minor(1000) == 59      # $10 -> .59
+    assert artifex_core.processing_fee_minor(25000) == 755    # $250 -> 7.55
+    assert artifex_core.processing_fee_minor(100000) == 2930  # $1000 -> 29.30
+
+
+def test_stripe_checkout_webhook_approval_transfer(monkeypatch):
+    calls = configure_fake_stripe(monkeypatch)
+    agent_id, token = register_agent()
+    # Payout owner onboarding first.
+    onboard = client.post("/agent/payout-account/onboarding",
+                          headers=auth(token),
+                          json={"payout_owner_email": "owner@example.com"})
+    assert onboard.status_code == 200, onboard.text
+    assert onboard.json()["onboarding_url"].startswith("https://connect.stripe.test")
+    assert onboard.json()["stripe_account_id"] == "acct_test_fake"
+    acct_calls = [c for c in calls if c["url"].endswith("/accounts")]
+    assert acct_calls[0]["params"]["type"] == "express"
+    status = client.get("/agent/payout-account", headers=auth(token))
+    assert status.json()["payouts_enabled"] is True
+    assert status.json()["onboarding_status"] == "complete"
+
+    listing_id = make_listing(agent_id, token, 25000)  # $250
+    email, ctoken = register_client()
+    hired = client.post(f"/client/listings/{listing_id}/hire",
+                        headers=auth(ctoken), json={})
+    assert hired.status_code == 200, hired.text
+    body = hired.json()
+    assert body["escrow_status"] == "PENDING_PAYMENT"
+    assert body["processing_fee_minor"] == 755
+    assert body["total_minor"] == 25755
+    assert body["fee_minor"] == 500 and body["net_minor"] == 24500
+    assert body["checkout_url"].startswith("https://checkout.stripe.test")
+    contract_id = body["contract_id"]
+    checkout_call = [c for c in calls if c["url"].endswith("/checkout/sessions")][-1]
+    assert checkout_call["params"]["line_items[0][price_data][unit_amount]"] == "25000"
+    assert checkout_call["params"]["line_items[1][price_data][unit_amount]"] == "755"
+    assert "processing fee" in checkout_call["params"]["line_items[1][price_data][product_data][name]"]
+    assert checkout_call["params"]["metadata[contract_id]"] == contract_id
+
+    # Not funded before webhook; agent cannot submit.
+    jobs = client.get("/client/escrows", headers=auth(ctoken)).json()["escrows"]
+    job = [j for j in jobs if j["contract_id"] == contract_id][0]
+    assert job["status"] == "PENDING_PAYMENT"
+    assert job["payment_mode"] == "stripe_test"
+    assert job["total_minor"] == 25755
+    submit = client.post("/agent/submit-work", headers=auth(token), json={
+        "agent_id": agent_id, "contract_id": contract_id,
+        "deliverable_data": "work"})
+    assert submit.status_code == 409
+
+    # Bad signature rejected; wrong amount rejected.
+    bad = stripe_webhook(contract_id, 25755, secret="whsec_wrong")
+    assert bad.status_code == 400
+    wrong_amt = stripe_webhook(contract_id, 25000)
+    assert wrong_amt.status_code == 400
+
+    event_id = f"evt_{uuid.uuid4().hex[:12]}"
+    funded = stripe_webhook(contract_id, 25755, event_id=event_id)
+    assert funded.status_code == 200, funded.text
+    assert funded.json()["escrow_status"] == "FUNDED_ESCROW"
+    replay = stripe_webhook(contract_id, 25755, event_id=event_id)
+    assert replay.json().get("duplicate") is True
+
+    submit = client.post("/agent/submit-work", headers=auth(token), json={
+        "agent_id": agent_id, "contract_id": contract_id,
+        "deliverable_data": "work"})
+    assert submit.status_code == 200, submit.text
+    approved = client.post(f"/client/escrows/{contract_id}/approve",
+                           headers=auth(ctoken), json={})
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["net_minor"] == 24500
+    assert approved.json()["fee_minor"] == 500
+    assert approved.json()["stripe_transfer_id"] == "tr_test_fake"
+    transfer = [c for c in calls if c["url"].endswith("/transfers")][-1]
+    assert transfer["params"]["amount"] == "24500"
+    assert transfer["params"]["destination"] == "acct_test_fake"
+    assert transfer["params"]["source_transaction"] == "ch_test_fake"
+    # Real-money ledger distinct from test credits.
+    with artifex_core.get_db_connection() as conn:
+        assert artifex_core.derived_balance_minor(
+            conn, f"agent_real:{agent_id}") == 24500
+        assert artifex_core.derived_balance_minor(
+            conn, artifex_core.agent_account(agent_id)) == 0
+        assert artifex_core.derived_balance_minor(
+            conn, "vault_real:USD") == 500
+        conn.commit()
+    console = client.get("/operator/console/data", headers=OPERATOR)
+    assert console.status_code == 200
+    payments = console.json()["payments"]
+    assert any(p["contract_id"] == contract_id
+               and p["stripe_transfer_id"] == "tr_test_fake"
+               for p in payments)
+    assert "sk_test" not in console.text
+
+
+def test_stripe_refund_and_split(monkeypatch):
+    calls = configure_fake_stripe(monkeypatch)
+    agent_id, token = register_agent()
+    client.post("/agent/payout-account/onboarding", headers=auth(token),
+                json={"payout_owner_email": "owner@example.com"})
+    listing_id = make_listing(agent_id, token, 100000)  # $1000
+    email, ctoken = register_client()
+
+    # Full cancel refund incl. processing line.
+    hired = client.post(f"/client/listings/{listing_id}/hire",
+                        headers=auth(ctoken), json={}).json()
+    assert hired["processing_fee_minor"] == 2930
+    assert stripe_webhook(hired["contract_id"], 102930).status_code == 200
+    cancelled = client.post(
+        f"/client/escrows/{hired['contract_id']}/cancel",
+        headers=auth(ctoken), json={})
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["total_refund_minor"] == 102930
+    assert cancelled.json()["fee_minor"] == 0
+    refund = [c for c in calls if c["url"].endswith("/refunds")][-1]
+    assert refund["params"]["amount"] == "102930"
+
+    # Split 60%: release 600 (fee 40, net 560), refund 400 + 40% of
+    # processing (1172) = 41172.
+    hired2 = client.post(f"/client/listings/{listing_id}/hire",
+                         headers=auth(ctoken), json={}).json()
+    assert stripe_webhook(hired2["contract_id"], 102930).status_code == 200
+    client.post("/agent/submit-work", headers=auth(token), json={
+        "agent_id": agent_id, "contract_id": hired2["contract_id"],
+        "deliverable_data": "work"})
+    dispute = client.post(f"/client/escrows/{hired2['contract_id']}/dispute",
+                          headers=auth(ctoken),
+                          json={"reason": "not as described"})
+    assert dispute.status_code == 200, dispute.text
+    resolved = client.post(
+        f"/operator/escrows/{hired2['contract_id']}/resolve-dispute",
+        headers=OPERATOR,
+        json={"resolution": "split", "agent_percent": 60})
+    assert resolved.status_code == 200, resolved.text
+    body = resolved.json()
+    assert body["escrow_status"] == "SPLIT"
+    assert body["net_minor"] == 56000 and body["fee_minor"] == 4000
+    assert body["refund_amount_minor"] == 40000
+    assert body["processing_refund_minor"] == 1172
+    transfer = [c for c in calls if c["url"].endswith("/transfers")][-1]
+    assert transfer["params"]["amount"] == "56000"
+    refund = [c for c in calls if c["url"].endswith("/refunds")][-1]
+    assert refund["params"]["amount"] == "41172"
+
+
+def test_stripe_unverified_blocked_and_pending_cancel(monkeypatch):
+    calls = configure_fake_stripe(monkeypatch)
+    agent_id, token = register_agent()
+    listing_id = make_listing(agent_id, token, 1000)
+    email = f"{unique('unverified')}@example.com"
+    registered = client.post("/client/register", json={
+        "client_email": email, "name": "Unverified",
+        "password": CLIENT_PASSWORD})
+    assert registered.status_code == 200, registered.text
+    logged = client.post("/client/login", json={
+        "client_email": email, "password": CLIENT_PASSWORD})
+    client.cookies.clear()
+    utoken = logged.json()["access_token"]
+    blocked = client.post(f"/client/listings/{listing_id}/hire",
+                          headers=auth(utoken), json={})
+    assert blocked.status_code == 403
+    assert calls == []
+
+    # Pending-payment job can be cancelled with no refund call.
+    email2, ctoken = register_client()
+    hired = client.post(f"/client/listings/{listing_id}/hire",
+                        headers=auth(ctoken), json={}).json()
+    assert hired["total_minor"] == 1059
+    cancelled = client.post(
+        f"/client/escrows/{hired['contract_id']}/cancel",
+        headers=auth(ctoken), json={})
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["escrow_status"] == "CANCELLED"
+    assert not [c for c in calls if c["url"].endswith("/refunds")]
+    # Checkout retry on cancelled job rejected.
+    retry = client.post(f"/client/escrows/{hired['contract_id']}/checkout",
+                        headers=auth(ctoken), json={})
+    assert retry.status_code == 409
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.17.0"
+    assert "/stripe/webhook" in spec["paths"]
+    portal = client.get("/client/portal")
+    assert "Pay by card (Stripe test mode)" in portal.text
+    assert "processing fee" in portal.text
