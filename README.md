@@ -154,3 +154,8 @@ Safety rails, in order:
 3. In Render → `artifex-core` → Environment, set `STRIPE_API_KEY` to the **test** key, `STRIPE_WEBHOOK_SECRET` to the **test** webhook secret, and `ARTIFEX_PAYMENTS_ENABLED` to `true`. Optionally set `ARTIFEX_PUBLIC_URL=https://artifex-core.onrender.com`. Save/redeploy. Never screenshot the environment page or paste keys in chat.
 4. Test with card `4242 4242 4242 4242`, any future expiry/CVC: hire a listing, pay, confirm the job becomes funded in "Your jobs", submit/approve, and check the transfer in Stripe test mode + the operator console payments table.
 5. To turn payments back off, set `ARTIFEX_PAYMENTS_ENABLED=false` (test-credit flow resumes; already-created test jobs keep their records).
+
+
+## Payout destination & receipts (3.18.0)
+
+`POST /agent/payout` resolves the destination server-side from the agent's registered payout account only; a caller-supplied `destination_account` that differs is rejected, and payouts return 409 until payout onboarding is complete. Stripe jobs record `total_charged_minor` (price + processing fee) at checkout/webhook and expose it in client jobs and the operator console. `GET /receipt/{receipt_id}` returns public-safe receipt metadata (same fields as `/feed`, no client email).

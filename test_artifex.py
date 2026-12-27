@@ -63,6 +63,18 @@ def register_client(email=None, name="Test Client", password=CLIENT_PASSWORD):
     return email, logged_in.json()["access_token"]
 
 
+def complete_payout_onboarding(agent_id, account="acct_test_registered"):
+    with artifex_core.get_db_connection() as conn:
+        artifex_core.ensure_schema(conn)
+        conn.execute(
+            "UPDATE agents SET stripe_account_id=?, payout_owner_email=?, "
+            "payout_onboarding_status='complete', payout_payouts_enabled=1, "
+            "payout_details_submitted=1, payout_charges_enabled=1 WHERE agent_id=?",
+            (account, "owner@example.com", agent_id))
+        conn.commit()
+    return account
+
+
 OPERATOR = {"X-Operator-Key": "test-operator-key"}
 
 
@@ -236,16 +248,17 @@ def test_wallet_debit_cannot_overdraw():
     )
     assert released.status_code == 200, released.text
 
+    complete_payout_onboarding(agent_id)
     too_much = client.post(
         "/agent/payout",
-        json={"agent_id": agent_id, "amount": 100.01, "destination_account": "test"},
+        json={"agent_id": agent_id, "amount": 100.01},
         headers=auth(token),
     )
     assert too_much.status_code == 400
 
     payout = client.post(
         "/agent/payout",
-        json={"agent_id": agent_id, "amount": 60.0, "destination_account": "test"},
+        json={"agent_id": agent_id, "amount": 60.0},
         headers=auth(token),
     )
     assert payout.status_code == 200, payout.text
@@ -459,7 +472,8 @@ def test_ledger_balanced_integer_entries_and_idempotency():
     assert sorted(amounts) == [-5000, 5000]
 
     # Payout idempotency: same key debits once.
-    payout = {"agent_id": agent_id, "amount": 20.0, "destination_account": "test",
+    complete_payout_onboarding(agent_id)
+    payout = {"agent_id": agent_id, "amount": 20.0,
               "idempotency_key": unique("payout")}
     one = client.post("/agent/payout", json=payout, headers=auth(token))
     two = client.post("/agent/payout", json=payout, headers=auth(token))
@@ -481,9 +495,10 @@ def test_insufficient_funds_and_fractional_cent_rejected():
         headers=auth(token),
     )
     assert too_much.status_code == 400
+    complete_payout_onboarding(agent_id)
     fractional = client.post(
         "/agent/payout",
-        json={"agent_id": agent_id, "amount": 1.001, "destination_account": "test"},
+        json={"agent_id": agent_id, "amount": 1.001},
         headers=auth(token),
     )
     assert fractional.status_code == 400
@@ -1219,7 +1234,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.18.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1521,7 +1536,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.18.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1825,7 +1840,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.18.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2553,7 +2568,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.18.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3094,7 +3109,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.18.0"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3336,7 +3351,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.18.0"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3477,7 +3492,7 @@ def test_operator_hide_excludes_review_and_author_notice():
     assert "No reviews yet" in client.get("/marketplace").text
     assert "Hide review" in client.get("/operator/console").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.18.0"
     for path in ("/client/escrows/{contract_id}/review",
                  "/agents/{agent_id}/reviews",
                  "/listings/{listing_id}/reviews", "/agent/reviews",
@@ -3644,7 +3659,7 @@ def test_automated_flag_goes_to_operator_queue_without_auto_hide():
     assert "Listing reports needing your decision" in console
     assert "Hide listing" in console and "Unhide listing" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.18.0"
     for path in ("/client/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/request-review",
@@ -3810,6 +3825,12 @@ def test_stripe_checkout_webhook_approval_transfer(monkeypatch):
     assert job["status"] == "PENDING_PAYMENT"
     assert job["payment_mode"] == "stripe_test"
     assert job["total_minor"] == 25755
+    assert job["total_charged_minor"] == 25755
+    console = client.get("/operator/console/data", headers=OPERATOR).json()
+    cjob = [j for j in console["jobs"] if j["contract_id"] == contract_id][0]
+    assert cjob["total_charged_minor"] == 25755 and cjob["processing_fee_minor"] == 755
+    pay = [x for x in console["payments"] if x["contract_id"] == contract_id][0]
+    assert pay["total_charged_minor"] == 25755
     submit = client.post("/agent/submit-work", headers=auth(token), json={
         "agent_id": agent_id, "contract_id": contract_id,
         "deliverable_data": "work"})
@@ -3944,8 +3965,58 @@ def test_stripe_unverified_blocked_and_pending_cancel(monkeypatch):
                         headers=auth(ctoken), json={})
     assert retry.status_code == 409
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.18.0"
     assert "/stripe/webhook" in spec["paths"]
     portal = client.get("/client/portal")
     assert "Pay by card (Stripe test mode)" in portal.text
     assert "processing fee" in portal.text
+
+
+def test_payout_destination_resolved_server_side_riven_regression():
+    agent_id, token = register_agent()
+    client.post("/operator/test-credits", headers=OPERATOR,
+                json={"agent_id": agent_id, "amount_minor": 10000,
+                      "idempotency_key": unique("i")})
+    # Riven repro: arbitrary destination, onboarding not started -> 409, no drain
+    blocked = client.post("/agent/payout", headers=auth(token),
+                          json={"agent_id": agent_id, "amount": 1.0,
+                                "destination_account": "acct_TEST_NONE"})
+    assert blocked.status_code == 409, blocked.text
+    assert "no completed payout onboarding" in blocked.json()["detail"]
+    assert client.get(f"/agent/wallet/{agent_id}", headers=auth(token)).json()["balance_minor"] == 10000
+    # Even without destination, blocked until complete
+    assert client.post("/agent/payout", headers=auth(token),
+                       json={"agent_id": agent_id, "amount": 1.0}).status_code == 409
+    complete_payout_onboarding(agent_id, "acct_registered_1")
+    # Mismatched supplied destination rejected, no drain
+    bad = client.post("/agent/payout", headers=auth(token),
+                      json={"agent_id": agent_id, "amount": 1.0,
+                            "destination_account": "acct_TEST_NONE"})
+    assert bad.status_code == 400
+    assert client.get(f"/agent/wallet/{agent_id}", headers=auth(token)).json()["balance_minor"] == 10000
+    # Omitted destination -> registered account
+    ok = client.post("/agent/payout", headers=auth(token),
+                     json={"agent_id": agent_id, "amount": 1.0})
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["destination"] == "acct_registered_1"
+    assert ok.json()["balance_minor"] == 9900
+
+
+def test_receipt_endpoint_public_safe():
+    agent_id, token = register_agent()
+    email, client_token = register_client()
+    created = client.post("/escrow/create", headers=auth(client_token),
+                          json={"agent_id": agent_id, "amount": 10.0})
+    cid = created.json()["contract_id"]
+    sub = client.post("/agent/submit-work", headers=auth(token),
+                      json={"contract_id": cid, "agent_id": agent_id,
+                            "deliverable_data": "work"})
+    assert sub.status_code == 200, sub.text
+    rid = sub.json()["receipt_id"]
+    got = client.get(f"/receipt/{rid}")
+    assert got.status_code == 200, got.text
+    body = got.json()
+    assert body["receipt_id"] == rid and body["agent_id"] == agent_id
+    assert body["deliverable_hash"] == sub.json()["deliverable_hash"]
+    assert email not in got.text and "client_email" not in body
+    assert client.get("/receipt/rcpt_nope").status_code == 404
