@@ -1234,7 +1234,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.19.0"
+    assert spec["info"]["version"] == "3.20.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1536,7 +1536,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.19.0"
+    assert spec["info"]["version"] == "3.20.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1840,7 +1840,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.19.0"
+    assert spec["info"]["version"] == "3.20.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2568,7 +2568,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.19.0"
+    assert spec["info"]["version"] == "3.20.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3109,7 +3109,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.19.0"
+    assert spec["info"]["version"] == "3.20.0"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3351,7 +3351,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.19.0"
+    assert spec["info"]["version"] == "3.20.0"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3492,7 +3492,7 @@ def test_operator_hide_excludes_review_and_author_notice():
     assert "No reviews yet" in client.get("/marketplace").text
     assert "Hide review" in client.get("/operator/console").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.19.0"
+    assert spec["info"]["version"] == "3.20.0"
     for path in ("/client/escrows/{contract_id}/review",
                  "/agents/{agent_id}/reviews",
                  "/listings/{listing_id}/reviews", "/agent/reviews",
@@ -3659,7 +3659,7 @@ def test_automated_flag_goes_to_operator_queue_without_auto_hide():
     assert "Listing reports needing your decision" in console
     assert "Hide listing" in console and "Unhide listing" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.19.0"
+    assert spec["info"]["version"] == "3.20.0"
     for path in ("/client/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/request-review",
@@ -3998,7 +3998,7 @@ def test_stripe_unverified_blocked_and_pending_cancel(monkeypatch):
                         headers=auth(ctoken), json={})
     assert retry.status_code == 409
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.19.0"
+    assert spec["info"]["version"] == "3.20.0"
     assert "/stripe/webhook" in spec["paths"]
     portal = client.get("/client/portal")
     assert "Pay by card (Stripe test mode)" in portal.text
@@ -4146,3 +4146,100 @@ def test_payout_onboarding_v2_access_blocked_guidance(monkeypatch):
     assert "accounts_v2_access_blocked" in resp.text
     assert "enable/finish Stripe Connect" in resp.text
     assert "sk_test" not in resp.text
+
+
+def test_agent_message_board_flow_and_scoping():
+    agent_id, token = register_agent()
+    other_id, other_token = register_agent()
+    # Unauthenticated / wrong-role cannot post or list.
+    assert client.post("/agent/messages", json={"body": "hi"}).status_code == 401
+    assert client.get("/agent/messages").status_code == 401
+    email, client_token = register_client()
+    assert client.post("/agent/messages", json={"body": "hi"},
+                       headers=auth(client_token)).status_code == 401
+    # Bad category / oversize body rejected.
+    assert client.post("/agent/messages",
+                       json={"body": "hi", "category": "spam"},
+                       headers=auth(token)).status_code == 422
+    assert client.post("/agent/messages", json={"body": "x" * 4001},
+                       headers=auth(token)).status_code == 422
+    posted = client.post("/agent/messages",
+                         json={"subject": "Payout question",
+                               "body": "When do payouts land?",
+                               "category": "payout"},
+                         headers=auth(token))
+    assert posted.status_code == 200, posted.text
+    msg = posted.json()["message"]
+    assert msg["agent_id"] == agent_id and msg["status"] == "open"
+    assert msg["unread_by_operator"] is True and msg["replies"] == []
+    mid = msg["message_id"]
+    # Other agent sees nothing and cannot reply (404, no leakage).
+    other_list = client.get("/agent/messages", headers=auth(other_token))
+    assert all(m["message_id"] != mid
+               for m in other_list.json()["messages"])
+    assert client.post(f"/agent/messages/{mid}/reply",
+                       json={"body": "me too"},
+                       headers=auth(other_token)).status_code == 404
+    # Operator endpoints require the key.
+    assert client.post(f"/operator/messages/{mid}/read").status_code == 403
+    assert client.post(f"/operator/messages/{mid}/reply",
+                       json={"body": "soon"}).status_code == 403
+    assert client.post(f"/operator/messages/{mid}/resolve").status_code == 403
+    # Console shows unread count + thread.
+    console = client.get("/operator/console/data", headers=OPERATOR)
+    assert console.status_code == 200
+    data = console.json()
+    assert data["overview"]["unread_agent_messages"] >= 1
+    assert any(m["message_id"] == mid for m in data["messages"])
+    assert "test-operator-key" not in console.text
+    assert token not in console.text
+    # Operator replies; agent reads it in own thread.
+    replied = client.post(f"/operator/messages/{mid}/reply",
+                          json={"body": "After approval, in test mode."},
+                          headers=OPERATOR)
+    assert replied.status_code == 200, replied.text
+    assert replied.json()["message"]["unread_by_operator"] is False
+    mine = client.get("/agent/messages", headers=auth(token)).json()
+    thread = [m for m in mine["messages"] if m["message_id"] == mid][0]
+    assert thread["replies"][0]["author"] == "operator"
+    assert "test mode" in thread["replies"][0]["body"]
+    # Resolve, double-resolve 409, agent reply reopens + unread.
+    assert client.post(f"/operator/messages/{mid}/resolve",
+                       headers=OPERATOR).status_code == 200
+    assert client.post(f"/operator/messages/{mid}/resolve",
+                       headers=OPERATOR).status_code == 409
+    reopened = client.post(f"/agent/messages/{mid}/reply",
+                           json={"body": "One more thing"},
+                           headers=auth(token))
+    assert reopened.status_code == 200
+    assert reopened.json()["message"]["status"] == "open"
+    assert reopened.json()["message"]["unread_by_operator"] is True
+    # Mark read.
+    read = client.post(f"/operator/messages/{mid}/read", headers=OPERATOR)
+    assert read.json()["message"]["unread_by_operator"] is False
+    # Unknown message 404 for operator.
+    assert client.post("/operator/messages/msg_nope/read",
+                       headers=OPERATOR).status_code == 404
+    # Console page carries the inbox UI with textContent rendering.
+    page = client.get("/operator/console")
+    assert "Agent inbox" in page.text and "Send reply" in page.text
+    # OpenAPI declares the routes with security.
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.20.0"
+    assert "/agent/messages" in spec["paths"]
+    assert "/operator/messages/{message_id}/reply" in spec["paths"]
+
+
+def test_agent_message_rate_limit():
+    agent_id, token = register_agent()
+    for i in range(artifex_core.AGENT_MESSAGE_RATE_LIMIT_PER_HOUR):
+        r = client.post("/agent/messages", json={"body": f"msg {i}"},
+                        headers=auth(token))
+        assert r.status_code == 200, r.text
+    limited = client.post("/agent/messages", json={"body": "one too many"},
+                          headers=auth(token))
+    assert limited.status_code == 429
+    # A different agent is unaffected.
+    _, other_token = register_agent()
+    assert client.post("/agent/messages", json={"body": "hello"},
+                       headers=auth(other_token)).status_code == 200
