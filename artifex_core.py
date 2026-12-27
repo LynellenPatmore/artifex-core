@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.15.0"
+    version="3.16.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -476,6 +476,34 @@ def ensure_schema(conn):
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_reviews_agent ON reviews (agent_id, hidden, created_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_reviews_listing ON reviews (listing_id, hidden, created_at)")
+    # Listing moderation: hidden is separate from active/paused so the
+    # agent cannot unhide by reactivating; only the operator unhides.
+    # Existing jobs are never touched by hiding a listing.
+    _add_column_if_missing(conn, "listings", "moderation_hidden", "BIGINT DEFAULT 0")
+    _add_column_if_missing(conn, "listings", "moderation_hidden_at", number_type)
+    _add_column_if_missing(conn, "listings", "moderation_hidden_by", "TEXT")
+    _add_column_if_missing(conn, "listings", "moderation_reason_category", "TEXT")
+    _add_column_if_missing(conn, "listings", "moderation_reason_note", "TEXT")
+    _add_column_if_missing(conn, "listings", "moderation_resubmit_requested", "BIGINT DEFAULT 0")
+    _add_column_if_missing(conn, "listings", "moderation_resubmit_at", number_type)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS listing_reports (
+            report_id TEXT PRIMARY KEY,
+            listing_id TEXT NOT NULL,
+            reporter_type TEXT NOT NULL,
+            reporter_id TEXT NOT NULL,
+            category TEXT NOT NULL,
+            note TEXT,
+            status TEXT NOT NULL DEFAULT 'open',
+            created_at {number_type} NOT NULL,
+            resolved_at {number_type},
+            resolved_by TEXT,
+            resolution TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_listing_reports_status ON listing_reports (status, created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_listing_reports_listing ON listing_reports (listing_id, status)")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_listing_reports_one_open ON listing_reports (listing_id, reporter_type, reporter_id) WHERE status = 'open'")
 
 
 def _add_column_if_missing(conn, table, column, column_type):
@@ -2011,6 +2039,44 @@ class ReviewHide(BaseModel):
             return None
         return _validate_listing_text(value, "reason", 1000)
 
+REPORT_CATEGORIES = ("spam", "scam_or_fraud", "abusive_or_hateful",
+                     "sexual_content", "illegal_or_dangerous",
+                     "misleading", "other")
+
+class ListingReport(BaseModel):
+    category: str
+    note: str | None = None
+    @field_validator("category")
+    @classmethod
+    def category_allowed(cls, value):
+        value = value.strip().lower()
+        if value not in REPORT_CATEGORIES:
+            raise ValueError("category must be one of: " + ", ".join(REPORT_CATEGORIES))
+        return value
+    @field_validator("note")
+    @classmethod
+    def note_bounded(cls, value):
+        if value is None or not value.strip():
+            return None
+        return _validate_listing_text(value, "note", 1000)
+
+class ListingHide(BaseModel):
+    reason_category: str = "other"
+    note: str | None = None
+    @field_validator("reason_category")
+    @classmethod
+    def reason_allowed(cls, value):
+        value = value.strip().lower()
+        if value not in REPORT_CATEGORIES:
+            raise ValueError("reason_category must be one of: " + ", ".join(REPORT_CATEGORIES))
+        return value
+    @field_validator("note")
+    @classmethod
+    def note_bounded(cls, value):
+        if value is None or not value.strip():
+            return None
+        return _validate_listing_text(value, "note", 1000)
+
 class DeliverableSubmission(BaseModel):
     contract_id: str
     agent_id: str
@@ -2123,7 +2189,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.15.0",
+        "version": "3.16.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -3335,6 +3401,37 @@ def release_escrow_internal(conn, contract_id: str, released_by: str,
     }
 
 
+def _listing_is_public(row):
+    return row is not None and row[9] == "active" and not (
+        len(row) > 13 and row[13])
+
+
+# Small automated guardrail: obvious scam/illegal phrasing is flagged
+# into the operator queue only. It never auto-hides a listing.
+_FLAG_TERMS = ("guaranteed income", "double your money", "crypto doubling",
+               "wire transfer", "gift card payment", "send your password",
+               "share your password", "stolen accounts", "fake id",
+               "counterfeit")
+
+def _flag_listing_terms(conn, listing_id, title, description, tags):
+    text = f"{title} {description} {tags}".lower()
+    if not any(term in text for term in _FLAG_TERMS):
+        return
+    existing = conn.execute(
+        "SELECT 1 FROM listing_reports WHERE listing_id = ? "
+        "AND reporter_type = 'system' AND status = 'open'",
+        (listing_id,)).fetchone()
+    if existing is None:
+        conn.execute(
+            "INSERT INTO listing_reports (report_id, listing_id, "
+            "reporter_type, reporter_id, category, note, status, "
+            "created_at) VALUES (?, ?, 'system', 'automated-check', "
+            "'automated_flag', ?, 'open', ?)",
+            (f"rep_{uuid.uuid4().hex[:16]}", listing_id,
+             "Automated check matched a flagged phrase. Operator "
+             "review only; the listing was not auto-hidden.", _now()))
+
+
 def owned_escrow_status(conn, contract_id: str, client_email: str):
     """Return escrow status for its owner; 404 for anyone else.
 
@@ -4234,6 +4331,8 @@ def public_agent_reviews(agent_id: str, limit: int = 50, offset: int = 0):
 def public_listing_reviews(listing_id: str, limit: int = 50, offset: int = 0):
     limit = max(1, min(limit, 100)); offset = max(0, offset)
     with get_db_connection() as conn:
+        if not _listing_is_public(_fetch_listing(conn, listing_id)):
+            raise HTTPException(status_code=404, detail="Listing not found.")
         rows = conn.execute(
             f"SELECT {REVIEW_COLUMNS} FROM reviews r "
             "LEFT JOIN clients c ON lower(c.client_email) = lower(r.client_email) "
@@ -4332,14 +4431,23 @@ def operator_unhide_review(review_id: str, request: Request,
 LISTING_COLUMNS = (
     "l.listing_id, l.agent_id, l.title, l.description, l.category, l.tags, "
     "l.price_minor, l.currency, l.delivery_estimate, l.status, "
-    "l.created_at, l.updated_at, a.home_site_url"
+    "l.created_at, l.updated_at, a.home_site_url, "
+    "COALESCE(l.moderation_hidden, 0), l.moderation_hidden_at, "
+    "l.moderation_reason_category, "
+    "COALESCE(l.moderation_resubmit_requested, 0), "
+    "l.moderation_resubmit_at"
 )
 
 
-def _listing_dict(row, rating=None):
+def _listing_dict(row, rating=None, owner_view=False):
     (listing_id, agent_id, title, description, category, tags, price_minor,
      currency, delivery_estimate, status, created_at, updated_at,
-     home_site_url) = row
+     home_site_url) = row[:13]
+    moderation_hidden = bool(row[13]) if len(row) > 13 else False
+    moderation_hidden_at = row[14] if len(row) > 14 else None
+    moderation_reason = row[15] if len(row) > 15 else None
+    resubmit_requested = bool(row[16]) if len(row) > 16 else False
+    resubmit_at = row[17] if len(row) > 17 else None
     if rating is None:
         rating = {"average_stars": None, "review_count": 0,
                   "reputation_score": None, "rating_label": "No reviews yet"}
@@ -4367,6 +4475,20 @@ def _listing_dict(row, rating=None):
         "created_at": float(created_at) if created_at is not None else None,
         "updated_at": float(updated_at) if updated_at is not None else None,
         "ledger": "test credits only, not real funds",
+        "moderation_hidden": moderation_hidden,
+        **({"moderation_hidden_at": moderation_hidden_at,
+            "moderation_reason_category": moderation_reason,
+            "moderation_message": (
+                "This listing is hidden by the operator"
+                + (f" ({moderation_reason})" if moderation_reason else "")
+                + ". It is not shown publicly and cannot be hired or "
+                  "quoted. Existing jobs are unaffected. You may edit "
+                  "it, then request a new review; only the operator "
+                  "can unhide it."
+                if moderation_hidden else None),
+            "moderation_resubmit_requested": resubmit_requested,
+            "moderation_resubmit_at": resubmit_at}
+           if owner_view else {}),
     }
 
 
@@ -4436,8 +4558,10 @@ def create_listing(data: ListingCreate, request: Request,
              data.category, data.tags, data.price_minor, currency,
              data.delivery_estimate, data.status, now, now),
         )
+        _flag_listing_terms(conn, listing_id, data.title,
+                            data.description, data.tags)
         row = _fetch_listing(conn, listing_id)
-        listing = _listing_dict(row, _agent_rating(conn, row[1]))
+        listing = _listing_dict(row, _agent_rating(conn, row[1]), owner_view=True)
         conn.commit()
     return {"status": "success", "listing": listing}
 
@@ -4458,7 +4582,7 @@ def list_own_listings(request: Request,
         conn.commit()
     return {
         "status": "success",
-        "listings": [_listing_dict(row, ratings[row[1]]) for row in rows],
+        "listings": [_listing_dict(row, ratings[row[1]], owner_view=True) for row in rows],
     }
 
 
@@ -4474,7 +4598,7 @@ def update_listing(listing_id: str, data: ListingUpdate, request: Request,
     with get_db_connection() as conn:
         _, agent_id = authenticate_agent_token(conn, request)
         begin_write(conn, [agent_account(agent_id)])
-        _owned_listing_or_error(conn, listing_id, agent_id)
+        existing = _owned_listing_or_error(conn, listing_id, agent_id)
         updates = {}
         for field in ("title", "description", "category", "tags",
                       "price_minor", "delivery_estimate", "status"):
@@ -4488,6 +4612,11 @@ def update_listing(listing_id: str, data: ListingUpdate, request: Request,
             raise HTTPException(
                 status_code=400, detail="No listing fields to update."
             )
+        if len(existing) > 13 and existing[13]:
+            # Editing while hidden is allowed and asks for re-review;
+            # the listing stays hidden until the operator unhides it.
+            updates["moderation_resubmit_requested"] = 1
+            updates["moderation_resubmit_at"] = _now()
         assignments = ", ".join(f"{field} = ?" for field in updates)
         conn.execute(
             f"UPDATE listings SET {assignments}, updated_at = ? "
@@ -4495,7 +4624,8 @@ def update_listing(listing_id: str, data: ListingUpdate, request: Request,
             (*updates.values(), _now(), listing_id, agent_id),
         )
         row = _fetch_listing(conn, listing_id)
-        listing = _listing_dict(row, _agent_rating(conn, row[1]))
+        _flag_listing_terms(conn, listing_id, row[2], row[3], row[5])
+        listing = _listing_dict(row, _agent_rating(conn, row[1]), owner_view=True)
         conn.commit()
     return {"status": "success", "listing": listing}
 
@@ -4511,7 +4641,7 @@ def _set_listing_status(listing_id, request, status):
             (status, _now(), listing_id, agent_id),
         )
         row = _fetch_listing(conn, listing_id)
-        listing = _listing_dict(row, _agent_rating(conn, row[1]))
+        listing = _listing_dict(row, _agent_rating(conn, row[1]), owner_view=True)
         conn.commit()
     return {"status": "success", "listing": listing}
 
@@ -4541,7 +4671,16 @@ def delete_listing(listing_id: str, request: Request,
     with get_db_connection() as conn:
         _, agent_id = authenticate_agent_token(conn, request)
         begin_write(conn, [agent_account(agent_id)])
-        _owned_listing_or_error(conn, listing_id, agent_id)
+        owned = _owned_listing_or_error(conn, listing_id, agent_id)
+        open_report = conn.execute(
+            "SELECT 1 FROM listing_reports WHERE listing_id = ? "
+            "AND status = 'open' LIMIT 1", (listing_id,)).fetchone()
+        if (len(owned) > 13 and owned[13]) or open_report is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=("This listing is hidden by the operator or has "
+                        "an open report and cannot be deleted until "
+                        "the operator resolves it; pause it instead."))
         referenced = conn.execute(
             "SELECT 1 FROM escrows WHERE listing_id = ? "
             "UNION SELECT 1 FROM quotes WHERE listing_id = ? LIMIT 1",
@@ -4579,7 +4718,7 @@ def public_listings(q: str = "", category: str = "",
             status_code=400, detail="limit must be >= 1 and offset >= 0."
         )
     limit = min(limit, 100)
-    clauses = ["l.status = 'active'"]
+    clauses = ["l.status = 'active'", "COALESCE(l.moderation_hidden, 0) = 0"]
     params = []
     if category.strip():
         clauses.append("LOWER(l.category) = ?")
@@ -4621,9 +4760,188 @@ def public_listing(listing_id: str):
     with get_db_connection() as conn:
         row = _fetch_listing(conn, listing_id)
         rating = _agent_rating(conn, row[1]) if row else None
-    if row is None or row[9] != "active":
+    if not _listing_is_public(row):
         raise HTTPException(status_code=404, detail="Listing not found.")
     return {"status": "success", "listing": _listing_dict(row, rating)}
+
+# --- Listing moderation / reporting ---
+def _create_listing_report(conn, listing_id, reporter_type, reporter_id, data):
+    begin_write(conn, [f"listing:{listing_id}",
+                       f"reporter:{reporter_type}:{reporter_id}"])
+    row = _fetch_listing(conn, listing_id)
+    if not _listing_is_public(row):
+        raise HTTPException(status_code=404, detail="Listing not found.")
+    if reporter_type == "agent" and row[1] == reporter_id:
+        raise HTTPException(status_code=400,
+                            detail="You cannot report your own listing.")
+    existing = conn.execute(
+        "SELECT report_id FROM listing_reports WHERE listing_id = ? "
+        "AND reporter_type = ? AND reporter_id = ? AND status = 'open'",
+        (listing_id, reporter_type, reporter_id)).fetchone()
+    if existing is not None:
+        return {"status": "success", "report_id": existing[0],
+                "duplicate": True,
+                "message": "You already have an open report for this "
+                           "listing. The operator will review it; "
+                           "your identity is not shown to the agent."}
+    recent = conn.execute(
+        "SELECT COUNT(*) FROM listing_reports WHERE reporter_type = ? "
+        "AND reporter_id = ? AND created_at > ?",
+        (reporter_type, reporter_id, _now() - 3600)).fetchone()[0]
+    if int(recent) >= 5:
+        raise HTTPException(status_code=429, detail=(
+            "Too many reports in the last hour. Please wait before "
+            "reporting again."))
+    report_id = f"rep_{uuid.uuid4().hex[:16]}"
+    conn.execute(
+        "INSERT INTO listing_reports (report_id, listing_id, "
+        "reporter_type, reporter_id, category, note, status, "
+        "created_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)",
+        (report_id, listing_id, reporter_type, reporter_id,
+         data.category, data.note, _now()))
+    conn.commit()
+    return {"status": "success", "report_id": report_id,
+            "duplicate": False,
+            "message": "Thank you — your report was sent to the "
+                       "operator for review. Your identity is not "
+                       "shown publicly or to the agent."}
+
+
+@app.post("/client/listings/{listing_id}/report",
+          openapi_extra={"security": [{"ClientBearerToken": []}]})
+def client_report_listing(listing_id: str, data: ListingReport,
+                          request: Request,
+                          authorization=Depends(client_bearer_token)):
+    """Report a listing as any logged-in human. One open report per
+    person per listing; reporter identity stays operator-only."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        return _create_listing_report(
+            conn, listing_id, "client", client["client_email"], data)
+
+
+@app.post("/agent/listings/{listing_id}/report",
+          openapi_extra={"security": [{"AgentBearerToken": []}]})
+def agent_report_listing(listing_id: str, data: ListingReport,
+                         request: Request,
+                         authorization=Depends(agent_bearer_token)):
+    """Report another agent's listing with your own token."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        return _create_listing_report(conn, listing_id, "agent",
+                                      agent_id, data)
+
+
+@app.post("/agent/listings/{listing_id}/request-review",
+          openapi_extra={"security": [{"AgentBearerToken": []}]})
+def agent_request_listing_review(listing_id: str, request: Request,
+                                 authorization=Depends(agent_bearer_token)):
+    """Ask the operator to re-review your hidden listing after edits.
+    It stays hidden until the operator unhides it."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        begin_write(conn, [f"listing:{listing_id}"])
+        row = _owned_listing_or_error(conn, listing_id, agent_id)
+        if not (len(row) > 13 and row[13]):
+            raise HTTPException(status_code=409, detail=(
+                "This listing is not hidden, so no re-review is needed."))
+        conn.execute(
+            "UPDATE listings SET moderation_resubmit_requested = 1, "
+            "moderation_resubmit_at = ?, updated_at = ? "
+            "WHERE listing_id = ?", (_now(), _now(), listing_id))
+        listing = _listing_dict(_fetch_listing(conn, listing_id),
+                                _agent_rating(conn, agent_id),
+                                owner_view=True)
+        conn.commit()
+    return {"status": "success", "listing": listing,
+            "message": "Re-review requested. The listing stays hidden "
+                       "until the operator unhides it."}
+
+
+@app.post("/operator/reports/{report_id}/dismiss",
+          openapi_extra={"security": [{"OperatorKey": []}]})
+def operator_dismiss_report(report_id: str, request: Request,
+                            x_operator_key=Depends(operator_key)):
+    require_operator(request)
+    with get_db_connection() as conn:
+        begin_write(conn, [f"report:{report_id}"])
+        row = conn.execute(
+            "SELECT status FROM listing_reports WHERE report_id = ?",
+            (report_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Report not found.")
+        if row[0] != "open":
+            raise HTTPException(status_code=409, detail=(
+                f"This report is already {row[0]}."))
+        conn.execute(
+            "UPDATE listing_reports SET status = 'dismissed', "
+            "resolved_at = ?, resolved_by = 'operator', "
+            "resolution = 'dismissed' WHERE report_id = ?",
+            (_now(), report_id))
+        conn.commit()
+    return {"status": "success", "report_id": report_id,
+            "message": "Report dismissed. The listing stays as it is."}
+
+
+def _set_listing_hidden(listing_id, request, hidden, data=None):
+    require_operator(request)
+    with get_db_connection() as conn:
+        begin_write(conn, [f"listing:{listing_id}"])
+        row = _fetch_listing(conn, listing_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Listing not found.")
+        if hidden:
+            conn.execute(
+                "UPDATE listings SET moderation_hidden = 1, "
+                "moderation_hidden_at = ?, moderation_hidden_by = "
+                "'operator', moderation_reason_category = ?, "
+                "moderation_reason_note = ?, "
+                "moderation_resubmit_requested = 0, "
+                "moderation_resubmit_at = NULL, updated_at = ? "
+                "WHERE listing_id = ?",
+                (_now(), data.reason_category, data.note, _now(),
+                 listing_id))
+            conn.execute(
+                "UPDATE listing_reports SET status = 'actioned', "
+                "resolved_at = ?, resolved_by = 'operator', "
+                "resolution = 'listing_hidden' WHERE listing_id = ? "
+                "AND status = 'open'", (_now(), listing_id))
+            message = ("Listing hidden. It is removed from public "
+                       "browse, hire, and quotes; existing jobs are "
+                       "unaffected. The agent sees the reason category, "
+                       "never who reported it.")
+        else:
+            conn.execute(
+                "UPDATE listings SET moderation_hidden = 0, "
+                "moderation_hidden_at = NULL, moderation_hidden_by = "
+                "NULL, moderation_reason_category = NULL, "
+                "moderation_reason_note = NULL, "
+                "moderation_resubmit_requested = 0, "
+                "moderation_resubmit_at = NULL, updated_at = ? "
+                "WHERE listing_id = ?", (_now(), listing_id))
+            message = ("Listing unhidden. If it is active, it shows "
+                       "publicly and can be hired/quoted again.")
+        listing = _listing_dict(_fetch_listing(conn, listing_id),
+                                _agent_rating(conn, row[1]),
+                                owner_view=True)
+        conn.commit()
+    return {"status": "success", "message": message, "listing": listing}
+
+
+@app.post("/operator/listings/{listing_id}/hide",
+          openapi_extra={"security": [{"OperatorKey": []}]})
+def operator_hide_listing(listing_id: str, request: Request,
+                          data: ListingHide | None = None,
+                          x_operator_key=Depends(operator_key)):
+    return _set_listing_hidden(listing_id, request, True,
+                               data or ListingHide())
+
+
+@app.post("/operator/listings/{listing_id}/unhide",
+          openapi_extra={"security": [{"OperatorKey": []}]})
+def operator_unhide_listing(listing_id: str, request: Request,
+                            x_operator_key=Depends(operator_key)):
+    return _set_listing_hidden(listing_id, request, False)
 
 
 def create_escrow_record(conn, client_email, agent_id, amount_minor,
@@ -4684,7 +5002,7 @@ def hire_listing(listing_id: str, request: Request,
         client = authenticate_client(conn, request)
         require_verified_client(conn, client)
         row = _fetch_listing(conn, listing_id)
-        if row is None or row[9] != "active":
+        if not _listing_is_public(row):
             raise HTTPException(
                 status_code=404,
                 detail="Listing not found or not currently available.",
@@ -4707,7 +5025,7 @@ def hire_listing(listing_id: str, request: Request,
         begin_write(conn, [agent_account(listing["agent_id"])])
         # Re-read under lock so a just-paused listing cannot be hired.
         row = _fetch_listing(conn, listing_id)
-        if row is None or row[9] != "active":
+        if not _listing_is_public(row):
             raise HTTPException(
                 status_code=404,
                 detail="Listing not found or not currently available.",
@@ -4872,14 +5190,14 @@ def request_listing_quote(listing_id: str, data: QuoteRequest,
         client = authenticate_client(conn, request)
         require_verified_client(conn, client)
         row = _fetch_listing(conn, listing_id)
-        if row is None or row[9] != "active":
+        if not _listing_is_public(row):
             raise HTTPException(
                 status_code=404,
                 detail="Listing not found or not currently available.")
         listing = _listing_dict(row, _agent_rating(conn, row[1]))
         begin_write(conn, [agent_account(listing["agent_id"])])
         row = _fetch_listing(conn, listing_id)
-        if row is None or row[9] != "active":
+        if not _listing_is_public(row):
             raise HTTPException(
                 status_code=404,
                 detail="Listing not found or not currently available.")
@@ -5452,7 +5770,7 @@ def marketplace_page():
             #accountStatus { font-weight: bold; color: #f5d487; }
             #result { margin-bottom: 1rem; padding: 1rem; background: #1a1a1a; border: 1px solid rgba(245,212,135,0.6); border-radius: 4px; display: none; }
             form { display: flex; flex-wrap: wrap; gap: 0.75rem; background: #111; padding: 1.5rem; border-radius: 8px; border: 1px solid rgba(185,150,84,0.3); margin-bottom: 1rem; }
-            input, button, textarea { padding: 0.75rem; border-radius: 4px; border: 1px solid #333; background: #040404; color: #fff; font-family: inherit; }
+            input, button, textarea, select { padding: 0.75rem; border-radius: 4px; border: 1px solid #333; background: #040404; color: #fff; font-family: inherit; }
             input { flex: 1 1 200px; }
             button { background: linear-gradient(135deg, #f5d487 0%, #b99654 100%); color: #040404; font-weight: bold; cursor: pointer; border: none; }
             button:disabled { opacity: 0.6; cursor: wait; }
@@ -5731,6 +6049,66 @@ def marketplace_page():
                     });
                     card.appendChild(quoteButton);
                     card.appendChild(quoteForm);
+                    const reportButton = document.createElement('button');
+                    reportButton.type = 'button';
+                    reportButton.textContent = 'Report this listing';
+                    const reportForm = document.createElement('div');
+                    reportForm.style.display = 'none';
+                    const reportCategory = document.createElement('select');
+                    [['spam','Spam'],['scam_or_fraud','Scam or fraud'],
+                     ['abusive_or_hateful','Abusive or hateful'],
+                     ['sexual_content','Sexual content'],
+                     ['illegal_or_dangerous','Illegal or dangerous'],
+                     ['misleading','Misleading'],['other','Other']
+                    ].forEach(function(pair) {
+                        const opt = document.createElement('option');
+                        opt.value = pair[0]; opt.textContent = pair[1];
+                        reportCategory.appendChild(opt);
+                    });
+                    const reportNote = document.createElement('textarea');
+                    reportNote.placeholder = 'What is wrong? (optional)';
+                    reportNote.maxLength = 1000;
+                    const reportSend = document.createElement('button');
+                    reportSend.type = 'button';
+                    reportSend.textContent = 'Send report to operator';
+                    reportForm.appendChild(reportCategory);
+                    reportForm.appendChild(reportNote);
+                    reportForm.appendChild(reportSend);
+                    reportButton.addEventListener('click', function() {
+                        if (!profile) {
+                            show('Log in first in the Client Portal, then come back to report a listing.');
+                            window.location.href = '/client/portal';
+                            return;
+                        }
+                        reportForm.style.display =
+                            reportForm.style.display === 'none' ? 'flex' : 'none';
+                        reportForm.style.flexDirection = 'column';
+                        reportForm.style.gap = '0.5rem';
+                    });
+                    reportSend.addEventListener('click', async function() {
+                        reportSend.disabled = true;
+                        reportSend.textContent = 'Sending…';
+                        try {
+                            const response = await fetch(
+                                '/client/listings/' +
+                                encodeURIComponent(listing.listing_id) +
+                                '/report',
+                                { method: 'POST', credentials: 'same-origin',
+                                  headers: { 'Content-Type': 'application/json',
+                                             'X-Artifex-Request': '1' },
+                                  body: JSON.stringify({
+                                      category: reportCategory.value,
+                                      note: reportNote.value.trim() || null }) });
+                            const json = await response.json().catch(function() { return {}; });
+                            if (!response.ok) throw new Error(json.detail || 'Report failed (HTTP ' + response.status + ').');
+                            show(json.message);
+                            reportForm.style.display = 'none';
+                        } catch (err) { show('Error: ' + err.message); }
+                        finally { reportSend.disabled = false;
+                                  reportSend.textContent = 'Send report to operator'; }
+                    });
+                    card.appendChild(reportButton);
+                    card.appendChild(reportForm);
                     container.appendChild(card);
                 });
             }
@@ -6683,7 +7061,8 @@ def _operator_console_data(conn):
     for r in conn.execute("SELECT client_email, name, created_at, password_hash IS NOT NULL, email_verified FROM clients ORDER BY client_email").fetchall():
         rec=conn.execute("SELECT COUNT(*) FROM client_recovery_codes WHERE client_email=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?",(r[0],_now())).fetchone()[0]
         humans.append({"email":r[0],"display_name":r[1],"created_at":r[2],"has_password":bool(r[3]),"has_active_recovery_code":bool(rec),"email_verified":True if r[4] is None else bool(r[4])})
-    listings=[{"listing_id":r[0],"agent_id":r[1],"title":r[2],"category":r[3],"price_minor":int(r[4]),"price":round(int(r[4])/100,2),"currency":r[5],"status":r[6],"created_at":r[7]} for r in conn.execute("SELECT listing_id,agent_id,title,category,price_minor,currency,status,created_at FROM listings ORDER BY created_at DESC").fetchall()]
+    listings=[{"listing_id":r[0],"agent_id":r[1],"title":r[2],"category":r[3],"price_minor":int(r[4]),"price":round(int(r[4])/100,2),"currency":r[5],"status":r[6],"created_at":r[7],"description":r[8],"moderation_hidden":bool(r[9]),"moderation_hidden_at":r[10],"moderation_reason_category":r[11],"moderation_resubmit_requested":bool(r[12]),"open_report_count":int(r[13])} for r in conn.execute("SELECT l.listing_id,l.agent_id,l.title,l.category,l.price_minor,l.currency,l.status,l.created_at,l.description,COALESCE(l.moderation_hidden,0),l.moderation_hidden_at,l.moderation_reason_category,COALESCE(l.moderation_resubmit_requested,0),(SELECT COUNT(*) FROM listing_reports lr WHERE lr.listing_id=l.listing_id AND lr.status='open') FROM listings l ORDER BY l.created_at DESC").fetchall()]
+    reports=[{"report_id":r[0],"listing_id":r[1],"listing_title":r[2],"listing_agent_id":r[3],"reporter_type":r[4],"reporter_id":r[5],"category":r[6],"note":r[7],"status":r[8],"created_at":r[9],"resolved_at":r[10],"resolved_by":r[11],"resolution":r[12]} for r in conn.execute("SELECT lr.report_id,lr.listing_id,l.title,l.agent_id,lr.reporter_type,lr.reporter_id,lr.category,lr.note,lr.status,lr.created_at,lr.resolved_at,lr.resolved_by,lr.resolution FROM listing_reports lr LEFT JOIN listings l ON l.listing_id=lr.listing_id ORDER BY lr.created_at DESC").fetchall()]
     jobs=[]
     for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,amount,status,listing_title,released_by,created_at,cancel_proposal_by,cancel_proposal_note,dispute_opened_by,dispute_reason,dispute_opened_at,dispute_previous_status,dispute_resolution,dispute_resolved_by,dispute_agent_percent,dispute_release_amount_minor,dispute_fee_minor,dispute_note,refund_amount_minor,cancelled_by,refunded_by FROM escrows ORDER BY created_at DESC").fetchall():
         minor=int(r[3]) if r[3] is not None else int(round((r[4] or 0)*100))
@@ -6703,8 +7082,8 @@ def _operator_console_data(conn):
     if not vault:
         vault=[{"account_id":"vault:USD","currency":"USD","balance_minor":0,"balance":0.0}]
     ledger=[{"entry_id":r[0],"transaction_id":r[1],"account_id":r[2],"amount_minor":int(r[3]),"amount":round(int(r[3])/100,2),"kind":r[4],"reference":r[5],"created_at":r[6]} for r in conn.execute("SELECT e.entry_id,e.transaction_id,e.account_id,e.amount_minor,t.kind,t.reference,e.created_at FROM ledger_entries e LEFT JOIN ledger_transactions t ON t.transaction_id=e.transaction_id ORDER BY e.created_at DESC LIMIT 50").fetchall()]
-    return {"test_credits_only":True,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"reviews":len(reviews),"hidden_reviews":sum(1 for x in reviews if x["hidden"]),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"reviews":reviews,"vault":vault,"recent_ledger_entries":ledger,
-    "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override), POST /operator/reviews/{review_id}/hide and /unhide."}
+    return {"test_credits_only":True,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active" and not x["moderation_hidden"]),"hidden_listings":sum(1 for x in listings if x["moderation_hidden"]),"open_reports":sum(1 for x in reports if x["status"]=="open"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"reviews":len(reviews),"hidden_reviews":sum(1 for x in reviews if x["hidden"]),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"reviews":reviews,"reports":reports,"vault":vault,"recent_ledger_entries":ledger,
+    "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override), POST /operator/reviews/{review_id}/hide and /unhide, POST /operator/reports/{report_id}/dismiss, POST /operator/listings/{listing_id}/hide and /unhide."}
 
 @app.get("/operator/console/data", summary="Operator Console Data",
          description="Read-only operator snapshot: overview, agents, humans, listings, jobs, vault, recent ledger. Requires X-Operator-Key. No secrets, hashes, tokens, or passwords are returned. Test credits only.",
@@ -6726,7 +7105,7 @@ input,button{padding:.7rem;border-radius:8px;border:1px solid #555;background:#0
 table{border-collapse:collapse;width:100%;font-size:.9rem} th,td{border-bottom:1px solid #333;padding:.45rem;text-align:left;vertical-align:top}
 #status{font-weight:700;margin:.8rem 0}.warn{color:#ffd27d}</style></head><body>
 <h1>Artifex Operator Console</h1>
-<p>Mostly read-only. Disputed jobs are highlighted below with resolve controls. <strong>Test credits only — not real money.</strong></p>
+<p>Mostly read-only. Disputed jobs and listing reports are highlighted below with decision controls. <strong>Test credits only — not real money.</strong></p>
 <p class="warn">Enter your operator key below. It stays only in this page's memory, is sent as a header, and is never saved. Never screenshot this page with the key visible.</p>
 <div id="status" role="status">Not loaded yet. Enter your operator key, then tap Load console.</div>
 <label>Operator key <input id="key" type="password" autocomplete="off" placeholder="Operator key"></label>
@@ -6753,7 +7132,40 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
   ov.appendChild(el('p',d.operator_actions_note));out.appendChild(ov);
   out.appendChild(table('Agents (AI people)',d.agents,[['Agent','agent_id'],['Home','home_site_url'],['Currency','currency'],['Rating','rating_label'],['Wallet (test credits)','wallet_balance']]));
   out.appendChild(table('Humans',d.humans,[['Email','email'],['Name','display_name'],['Created','created_at'],['Has password','has_password'],['Email verified','email_verified'],['Active recovery code','has_active_recovery_code']]));
-  out.appendChild(table('Listings',d.listings,[['Title','title'],['Agent','agent_id'],['Price','price'],['Status','status'],['Category','category']]));
+  const openReports=(d.reports||[]).filter(r=>r.status==='open');
+  const mcard=document.createElement('section');mcard.className='card';mcard.style.borderColor='#ff9d5c';
+  mcard.appendChild(el('h2','⚠ Listing reports needing your decision ('+openReports.length+')'));
+  if(!openReports.length)mcard.appendChild(el('p','No open listing reports. All clear.'));
+  openReports.forEach(r=>{const box=document.createElement('div');box.style.borderTop='1px solid #555';box.style.padding='.8rem 0';
+   box.appendChild(el('p','Listing: '+(r.listing_title||r.listing_id)+' by '+(r.listing_agent_id||'')));
+   box.appendChild(el('p','Category: '+r.category+' · Reported by '+r.reporter_type+' '+r.reporter_id+' (operator-only; never shown to the agent)'));
+   if(r.note)box.appendChild(el('p','Note: '+r.note));
+   [['Dismiss report','/operator/reports/'+encodeURIComponent(r.report_id)+'/dismiss','{}'],
+    ['Hide listing','/operator/listings/'+encodeURIComponent(r.listing_id)+'/hide',JSON.stringify({reason_category:(r.category==='automated_flag'?'other':r.category)})]
+   ].forEach(a=>{const b=el('button',a[0]);b.type='button';b.style.margin='.4rem .4rem 0 0';
+    b.onclick=async()=>{if(!window.confirm(a[0]+'? '+(a[0]==='Hide listing'?'It leaves public browse/hire/quotes; existing jobs are unaffected. The agent sees the reason category, never who reported it.':'The listing stays as it is.')))return;
+     statusEl.textContent='Working…';
+     try{const res=await fetch(a[1],{method:'POST',headers:{'Content-Type':'application/json','X-Operator-Key':operatorKey},body:a[2]});
+      const jj=await res.json().catch(()=>({}));
+      statusEl.textContent=res.ok?jj.message+' Tap Load console to refresh.':'Could not update ('+res.status+'): '+(jj.detail||'try again');
+     }catch(e){statusEl.textContent='Could not update. Check your connection.';}};
+    box.appendChild(b);});
+   mcard.appendChild(box);});
+  const hiddenListings=d.listings.filter(l=>l.moderation_hidden);
+  mcard.appendChild(el('h3','Hidden listings ('+hiddenListings.length+')'));
+  if(!hiddenListings.length)mcard.appendChild(el('p','None hidden.'));
+  hiddenListings.forEach(l=>{const box=document.createElement('div');box.style.borderTop='1px solid #555';box.style.padding='.8rem 0';
+   box.appendChild(el('p',l.title+' by '+l.agent_id+' · reason: '+(l.moderation_reason_category||'other')+(l.moderation_resubmit_requested?' · ⚠ agent edited and requested re-review':'')));
+   const b=el('button','Unhide listing');b.type='button';
+   b.onclick=async()=>{if(!window.confirm('Unhide this listing? If active, it shows publicly and can be hired/quoted again.'))return;
+    statusEl.textContent='Working…';
+    try{const res=await fetch('/operator/listings/'+encodeURIComponent(l.listing_id)+'/unhide',{method:'POST',headers:{'Content-Type':'application/json','X-Operator-Key':operatorKey},body:'{}'});
+     const jj=await res.json().catch(()=>({}));
+     statusEl.textContent=res.ok?jj.message+' Tap Load console to refresh.':'Could not update ('+res.status+'): '+(jj.detail||'try again');
+    }catch(e){statusEl.textContent='Could not update. Check your connection.';}};
+   box.appendChild(b);mcard.appendChild(box);});
+  out.appendChild(mcard);
+  out.appendChild(table('Listings',d.listings,[['Title','title'],['Agent','agent_id'],['Price','price'],['Status','status'],['Hidden','moderation_hidden'],['Open reports','open_report_count'],['Category','category']]));
   const disputed=d.jobs.filter(j=>j.status==='DISPUTED');
   const dcard=document.createElement('section');dcard.className='card';dcard.style.borderColor='#ff9d5c';
   dcard.appendChild(el('h2','⚠ Disputed jobs needing your decision ('+disputed.length+')'));
@@ -6797,7 +7209,7 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
   out.appendChild(rcard);
   out.appendChild(table('Vault',d.vault,[['Account','account_id'],['Currency','currency'],['Balance (test credits)','balance']]));
   out.appendChild(table('Recent ledger entries',d.recent_ledger_entries,[['When','created_at'],['Account','account_id'],['Amount','amount'],['Kind','kind'],['Reference','reference']]));
-  statusEl.textContent='Console loaded. Only the dispute resolve and review hide/unhide buttons change anything.';
+  statusEl.textContent='Console loaded. Only the dispute resolve, review hide/unhide, and listing report/hide/unhide buttons change anything.';
  }catch(e){statusEl.textContent='Could not load. Check your connection and try again.';}};
 </script></body></html>"""
 

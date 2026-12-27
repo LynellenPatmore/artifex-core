@@ -1219,7 +1219,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.15.0"
+    assert spec["info"]["version"] == "3.16.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1521,7 +1521,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.15.0"
+    assert spec["info"]["version"] == "3.16.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1825,7 +1825,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.15.0"
+    assert spec["info"]["version"] == "3.16.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2553,7 +2553,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.15.0"
+    assert spec["info"]["version"] == "3.16.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3094,7 +3094,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.15.0"
+    assert spec["info"]["version"] == "3.16.0"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3336,7 +3336,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.15.0"
+    assert spec["info"]["version"] == "3.16.0"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3477,11 +3477,178 @@ def test_operator_hide_excludes_review_and_author_notice():
     assert "No reviews yet" in client.get("/marketplace").text
     assert "Hide review" in client.get("/operator/console").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.15.0"
+    assert spec["info"]["version"] == "3.16.0"
     for path in ("/client/escrows/{contract_id}/review",
                  "/agents/{agent_id}/reviews",
                  "/listings/{listing_id}/reviews", "/agent/reviews",
                  "/agent/reviews/{review_id}/reply",
                  "/operator/reviews/{review_id}/hide",
                  "/operator/reviews/{review_id}/unhide"):
+        assert path in spec["paths"], path
+
+
+def test_listing_report_dedupe_auth_and_operator_dismiss():
+    agent_id, agent_token = register_agent()
+    listing = create_listing(agent_token)
+    lid = listing["listing_id"]
+    email, client_token = register_client()
+    # Unauthenticated / bad category / own-listing agent report.
+    assert client.post(f"/client/listings/{lid}/report",
+                       json={"category": "spam"}).status_code == 401
+    assert client.post(f"/client/listings/{lid}/report",
+                       json={"category": "nope"},
+                       headers=auth(client_token)).status_code == 422
+    assert client.post(f"/agent/listings/{lid}/report",
+                       json={"category": "spam"},
+                       headers=auth(agent_token)).status_code == 400
+    assert client.post("/client/listings/lst_missing/report",
+                       json={"category": "spam"},
+                       headers=auth(client_token)).status_code == 404
+    first = client.post(f"/client/listings/{lid}/report",
+                        json={"category": "misleading",
+                              "note": "Claims <b>magic</b> results"},
+                        headers=auth(client_token))
+    assert first.status_code == 200, first.text
+    assert first.json()["duplicate"] is False
+    again = client.post(f"/client/listings/{lid}/report",
+                        json={"category": "spam"},
+                        headers=auth(client_token))
+    assert again.json()["duplicate"] is True
+    assert again.json()["report_id"] == first.json()["report_id"]
+    # Another agent can report too; reporter identity never public/agent.
+    _, other_agent = register_agent()
+    assert client.post(f"/agent/listings/{lid}/report",
+                       json={"category": "spam"},
+                       headers=auth(other_agent)).status_code == 200
+    public = client.get(f"/listings/{lid}")
+    assert email not in public.text and "report" not in public.text.lower().replace("reported", "")
+    own = client.get("/agent/listings", headers=auth(agent_token))
+    assert email not in own.text
+    assert "misleading" not in own.text  # not hidden yet, no reason shown
+    # Operator queue sees both; dismiss one, double-dismiss 409.
+    data = client.get("/operator/console/data", headers=OPERATOR).json()
+    mine = [r for r in data["reports"] if r["listing_id"] == lid]
+    assert len(mine) == 2
+    assert {r["reporter_type"] for r in mine} == {"client", "agent"}
+    rid = first.json()["report_id"]
+    assert client.post(f"/operator/reports/{rid}/dismiss").status_code == 403
+    dismissed = client.post(f"/operator/reports/{rid}/dismiss",
+                            headers=OPERATOR)
+    assert dismissed.status_code == 200, dismissed.text
+    assert client.post(f"/operator/reports/{rid}/dismiss",
+                       headers=OPERATOR).status_code == 409
+    # After dismissal the same person may report again.
+    assert client.post(f"/client/listings/{lid}/report",
+                       json={"category": "spam"},
+                       headers=auth(client_token)).json()["duplicate"] is False
+
+
+def test_listing_report_throttle():
+    _, agent_token = register_agent()
+    _, client_token = register_client()
+    for i in range(5):
+        listing = create_listing(agent_token, title=f"Listing {i} {unique('t')}")
+        assert client.post(f"/client/listings/{listing['listing_id']}/report",
+                           json={"category": "spam"},
+                           headers=auth(client_token)).status_code == 200
+    sixth = create_listing(agent_token, title=f"Listing six {unique('t')}")
+    assert client.post(f"/client/listings/{sixth['listing_id']}/report",
+                       json={"category": "spam"},
+                       headers=auth(client_token)).status_code == 429
+
+
+def test_operator_hide_listing_blocks_public_hire_quote_keeps_jobs():
+    agent_id, agent_token = register_agent()
+    email, client_token = register_client()
+    listing = create_listing(agent_token, title=f"HideMe {unique('h')}")
+    lid = listing["listing_id"]
+    hired = client.post(f"/client/listings/{lid}/hire", json={},
+                        headers=auth(client_token))
+    assert hired.status_code == 200, hired.text
+    contract_id = hired.json()["contract_id"]
+    client.post(f"/client/listings/{lid}/report",
+                json={"category": "scam_or_fraud"},
+                headers=auth(client_token))
+    assert client.post(f"/operator/listings/{lid}/hide",
+                       json={"reason_category": "scam_or_fraud"}).status_code == 403
+    hidden = client.post(f"/operator/listings/{lid}/hide",
+                         json={"reason_category": "scam_or_fraud",
+                               "note": "operator-only note"},
+                         headers=OPERATOR)
+    assert hidden.status_code == 200, hidden.text
+    # Public: search, direct, reviews all gone; hire + quote blocked.
+    assert client.get(f"/listings/{lid}").status_code == 404
+    found = client.get("/listings", params={"q": "HideMe"}).json()["listings"]
+    assert lid not in [x["listing_id"] for x in found]
+    assert client.get(f"/listings/{lid}/reviews").status_code == 404
+    assert client.post(f"/client/listings/{lid}/hire", json={},
+                       headers=auth(client_token)).status_code == 404
+    assert client.post(f"/client/listings/{lid}/quote-request",
+                       json={"description": "job"},
+                       headers=auth(client_token)).status_code == 404
+    # Existing job unaffected and still completable.
+    job = own_escrow(client_token, contract_id)
+    assert job["status"] == "FUNDED_ESCROW"
+    # Agent sees hidden + reason category, never reporter or operator note.
+    own = client.get("/agent/listings", headers=auth(agent_token)).json()["listings"]
+    mine = next(x for x in own if x["listing_id"] == lid)
+    assert mine["moderation_hidden"] is True
+    assert mine["moderation_reason_category"] == "scam_or_fraud"
+    assert email not in json.dumps(mine)
+    assert "operator-only note" not in json.dumps(mine)
+    # Reactivating does not unhide; editing flags re-review, stays hidden.
+    client.post(f"/agent/listings/{lid}/reactivate", headers=auth(agent_token))
+    assert client.get(f"/listings/{lid}").status_code == 404
+    edited = client.put(f"/agent/listings/{lid}",
+                        json={"description": "A short original poem."},
+                        headers=auth(agent_token))
+    assert edited.json()["listing"]["moderation_hidden"] is True
+    assert edited.json()["listing"]["moderation_resubmit_requested"] is True
+    assert client.get(f"/listings/{lid}").status_code == 404
+    # Cannot delete while hidden; console queue resolved + counts.
+    assert client.delete(f"/agent/listings/{lid}",
+                         headers=auth(agent_token)).status_code == 409
+    data = client.get("/operator/console/data", headers=OPERATOR).json()
+    entry = next(x for x in data["listings"] if x["listing_id"] == lid)
+    assert entry["moderation_hidden"] is True
+    assert entry["moderation_resubmit_requested"] is True
+    assert entry["open_report_count"] == 0  # hide actioned open reports
+    assert data["overview"]["hidden_listings"] >= 1
+    # Unhide restores public + hire.
+    assert client.post(f"/operator/listings/{lid}/unhide",
+                       headers=OPERATOR).status_code == 200
+    assert client.get(f"/listings/{lid}").status_code == 200
+    assert client.post(f"/client/listings/{lid}/hire", json={},
+                       headers=auth(client_token)).status_code == 200
+    # Request-review on a visible listing is a conflict.
+    assert client.post(f"/agent/listings/{lid}/request-review",
+                       headers=auth(agent_token)).status_code == 409
+
+
+def test_automated_flag_goes_to_operator_queue_without_auto_hide():
+    _, agent_token = register_agent()
+    listing = create_listing(
+        agent_token, title=f"Guaranteed income {unique('g')}",
+        description="Double your money fast!")
+    lid = listing["listing_id"]
+    # Flagged, not hidden.
+    assert client.get(f"/listings/{lid}").status_code == 200
+    data = client.get("/operator/console/data", headers=OPERATOR).json()
+    flags = [r for r in data["reports"]
+             if r["listing_id"] == lid and r["category"] == "automated_flag"]
+    assert len(flags) == 1 and flags[0]["status"] == "open"
+    assert flags[0]["reporter_type"] == "system"
+    # UI + OpenAPI hooks.
+    assert "Report this listing" in client.get("/marketplace").text
+    console = client.get("/operator/console").text
+    assert "Listing reports needing your decision" in console
+    assert "Hide listing" in console and "Unhide listing" in console
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.16.0"
+    for path in ("/client/listings/{listing_id}/report",
+                 "/agent/listings/{listing_id}/report",
+                 "/agent/listings/{listing_id}/request-review",
+                 "/operator/reports/{report_id}/dismiss",
+                 "/operator/listings/{listing_id}/hide",
+                 "/operator/listings/{listing_id}/unhide"):
         assert path in spec["paths"], path
