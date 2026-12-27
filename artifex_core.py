@@ -27,7 +27,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.18.0"
+    version="3.18.1"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -1472,11 +1472,35 @@ def stripe_api_request(config, method, path, params=None,
             body = response.read()
             status = int(getattr(response, "status", 200))
     except urllib.error.HTTPError as exc:
-        logging.warning("Stripe API request failed (%s)", exc.code)
-        raise HTTPException(status_code=502, detail=(
-            f"Stripe test-mode request failed (HTTP {exc.code}). "
-            "No money moved; check the test keys / connected account "
-            "and try again."))
+        # Surface Stripe's own error code/message/param (never keys or
+        # card data) so failures like "platform has not signed up for
+        # Connect" are diagnosable instead of a bare HTTP status.
+        stripe_code = stripe_message = stripe_param = None
+        try:
+            err = json.loads(exc.read().decode("utf-8")).get("error", {})
+            stripe_code = str(err.get("code") or "")[:80] or None
+            stripe_param = str(err.get("param") or "")[:80] or None
+            stripe_message = str(err.get("message") or "")[:300] or None
+        except Exception:
+            pass
+        logging.warning(
+            "Stripe API request failed (%s) code=%s param=%s message=%s",
+            exc.code, stripe_code, stripe_param, stripe_message)
+        detail = (f"Stripe test-mode request failed (HTTP {exc.code}). "
+                  "No money moved.")
+        if stripe_code:
+            detail += f" Stripe error: {stripe_code}."
+        if stripe_message:
+            detail += f" {stripe_message}"
+        if stripe_code in ("platform_registration_required",
+                           "connect_profile_not_submitted",
+                           "connect_identity_not_verified",
+                           "account_create_activation_required"):
+            detail += (" The operator must enable/finish Stripe Connect "
+                       "setup for the platform account in the Stripe "
+                       "dashboard (test mode: Connect settings / "
+                       "platform profile), then retry.")
+        raise HTTPException(status_code=502, detail=detail)
     except Exception as exc:  # network, timeout, DNS...
         logging.warning("Stripe API request failed (%s)",
                         type(exc).__name__)
@@ -2505,7 +2529,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.18.0",
+        "version": "3.18.1",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -6436,12 +6460,12 @@ def agent_payout_onboarding(data: PayoutOnboardingRequest,
         account = stripe_api_request(config, "POST", "/accounts", {
             "type": "express", "country": "US",
             "email": data.payout_owner_email,
-            "capabilities": {
-                "card_payments": {"requested": True},
-                "transfers": {"requested": True}},
+            # Separate charges + transfers: payout owner only needs
+            # the transfers capability (recipient), not card_payments.
+            "capabilities": {"transfers": {"requested": True}},
             "metadata": {"agent_id": agent_id,
                          "artifex_mode": "stripe_test"},
-        }, idempotency_key=f"connect-account:{agent_id}")
+        }, idempotency_key=f"connect-account-v2:{agent_id}")
         account_id = account.get("id")
     base = _public_base_url(request)
     link = stripe_api_request(config, "POST", "/account_links", {
