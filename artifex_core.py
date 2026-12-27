@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.11.1"
+    version="3.12.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -346,6 +346,49 @@ def ensure_schema(conn):
         "CREATE INDEX IF NOT EXISTS idx_listings_status_category "
         "ON listings (status, category)"
     )
+    # Email verification: existing accounts are grandfathered verified
+    # when the column first appears, so nobody already using Artifex
+    # (including legacy rows) is locked out by this feature landing.
+    # Only registrations after this point start unverified.
+    if _add_column_if_missing(conn, "clients", "email_verified", "BIGINT"):
+        conn.execute(
+            "UPDATE clients SET email_verified = 1 "
+            "WHERE email_verified IS NULL"
+        )
+    _add_column_if_missing(conn, "clients", "email_verified_at", number_type)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS client_email_verification_codes (
+            code_id TEXT PRIMARY KEY,
+            client_email TEXT NOT NULL,
+            code_hash TEXT NOT NULL UNIQUE,
+            created_at {number_type} NOT NULL,
+            expires_at {number_type} NOT NULL,
+            used_at {number_type},
+            revoked_at {number_type}
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_client_email_verification_email "
+        "ON client_email_verification_codes (client_email)"
+    )
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS client_email_verification_requests (
+            request_id TEXT PRIMARY KEY,
+            email_key TEXT NOT NULL,
+            peer_key TEXT NOT NULL,
+            requested_at {number_type} NOT NULL
+        )
+    """)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS client_email_verification_attempts (
+            attempt_key TEXT PRIMARY KEY,
+            client_email TEXT NOT NULL,
+            failed_count BIGINT NOT NULL DEFAULT 0,
+            last_failed_at {number_type},
+            locked_until {number_type},
+            updated_at {number_type} NOT NULL
+        )
+    """)
     _add_column_if_missing(conn, "escrows", "listing_id", "TEXT")
     _add_column_if_missing(conn, "escrows", "listing_title", "TEXT")
     _add_column_if_missing(conn, "escrows", "listing_price_minor", "BIGINT")
@@ -365,6 +408,8 @@ def _add_column_if_missing(conn, table, column, column_type):
         exists = any(row[1] == column for row in rows)
     if not exists:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+        return True
+    return False
 
 
 # --- Phase 1 identity helpers ---
@@ -649,7 +694,7 @@ def authenticate_client(conn, request: Request):
         auth_source = "cookie"
     row = conn.execute(
         """
-        SELECT s.session_id, s.client_email, s.expires_at, s.revoked_at, c.name
+        SELECT s.session_id, s.client_email, s.expires_at, s.revoked_at, c.name, c.email_verified
         FROM client_sessions s
         JOIN clients c ON lower(c.client_email) = lower(s.client_email)
         WHERE s.token_hash = ?
@@ -660,7 +705,7 @@ def authenticate_client(conn, request: Request):
         raise HTTPException(
             status_code=401, detail="Invalid, expired, or revoked client token."
         )
-    session_id, client_email, expires_at, _, name = row
+    session_id, client_email, expires_at, _, name, email_verified = row
     conn.execute(
         "UPDATE client_sessions SET last_used_at = ? WHERE session_id = ?",
         (_now(), session_id),
@@ -671,6 +716,7 @@ def authenticate_client(conn, request: Request):
         "name": name,
         "expires_at": float(expires_at),
         "auth_source": auth_source,
+        "email_verified": True if email_verified is None else bool(email_verified),
     }
 
 
@@ -683,6 +729,13 @@ CLIENT_RECOVERY_LOCK_SECONDS = 15 * 60
 EMAIL_RESET_COOLDOWN_SECONDS = 60
 EMAIL_RESET_MAX_PER_EMAIL_HOUR = 5
 EMAIL_RESET_MAX_PER_PEER_HOUR = 20
+# Verification codes live 24 hours (not 15 minutes like reset codes):
+# verifying is not urgent, and people often register, get distracted,
+# and come back later. Guessing stays throttled like reset.
+EMAIL_VERIFICATION_CODE_TTL_SECONDS = 24 * 60 * 60
+EMAIL_VERIFICATION_COOLDOWN_SECONDS = 60
+EMAIL_VERIFICATION_MAX_PER_EMAIL_HOUR = 5
+EMAIL_VERIFICATION_MAX_PER_PEER_HOUR = 20
 _RECOVERY_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 logger = logging.getLogger(__name__)
 
@@ -933,8 +986,23 @@ def _reset_email_text(code: str) -> str:
     )
 
 
-def send_password_reset_email_brevo(config, recipient: str, code: str) -> None:
-    """Send the reset code via Brevo transactional HTTPS API.
+def _verification_email_text(code: str) -> str:
+    return (
+        "Your Artifex email verification code is:\n\n"
+        f"{code}\n\n"
+        "It expires in 24 hours and can be used once. Log in to the "
+        "Artifex client portal and enter it to verify your email. "
+        "Until your email is verified you can browse and log in, but "
+        "you cannot hire an agent or create a job.\n\n"
+        "If you did not create an Artifex account, ignore this email. "
+        "Never share this code with anyone.\n"
+    )
+
+
+def send_password_reset_email_brevo(config, recipient: str, code: str,
+                                    subject="Artifex password reset code",
+                                    text=None) -> None:
+    """Send a code via Brevo transactional HTTPS API.
 
     Raises on failure; caller logs only error type/status.
     """
@@ -944,8 +1012,8 @@ def send_password_reset_email_brevo(config, recipient: str, code: str) -> None:
             "email": config["sender_email"],
         },
         "to": [{"email": recipient}],
-        "subject": "Artifex password reset code",
-        "textContent": _reset_email_text(code),
+        "subject": subject,
+        "textContent": text if text is not None else _reset_email_text(code),
     }).encode("utf-8")
     request = urllib.request.Request(
         BREVO_API_URL,
@@ -963,16 +1031,28 @@ def send_password_reset_email_brevo(config, recipient: str, code: str) -> None:
             raise RuntimeError(f"Brevo HTTPS delivery failed ({int(status)})")
 
 
-def send_password_reset_email(config, recipient: str, code: str) -> None:
-    """Dispatch reset email via configured transport. Raises on failure."""
+def send_password_reset_email(config, recipient: str, code: str,
+                              subject="Artifex password reset code",
+                              text=None) -> None:
+    """Dispatch code email via configured transport. Raises on failure."""
     if config.get("transport") == "brevo_https":
-        send_password_reset_email_brevo(config, recipient, code)
+        send_password_reset_email_brevo(config, recipient, code, subject, text)
         return
-    send_password_reset_email_smtp(config, recipient, code)
+    send_password_reset_email_smtp(config, recipient, code, subject, text)
 
 
-def send_password_reset_email_smtp(config, recipient: str, code: str) -> None:
-    """Send the temporary reset code by SMTP. Raises on failure.
+def send_verification_email(config, recipient: str, code: str) -> None:
+    send_password_reset_email(
+        config, recipient, code,
+        subject="Artifex email verification code",
+        text=_verification_email_text(code),
+    )
+
+
+def send_password_reset_email_smtp(config, recipient: str, code: str,
+                                   subject="Artifex password reset code",
+                                   text=None) -> None:
+    """Send a temporary code by SMTP. Raises on failure.
 
     The plaintext code exists only in this message and the caller's
     memory; it is never stored or logged.
@@ -980,8 +1060,8 @@ def send_password_reset_email_smtp(config, recipient: str, code: str) -> None:
     message = EmailMessage()
     message["From"] = config["from_header"]
     message["To"] = recipient
-    message["Subject"] = "Artifex password reset code"
-    message.set_content(_reset_email_text(code))
+    message["Subject"] = subject
+    message.set_content(text if text is not None else _reset_email_text(code))
     if config["tls_mode"] == "ssl":
         server = smtplib.SMTP_SSL(
             config["host"], config["port"], timeout=config["timeout"],
@@ -998,6 +1078,154 @@ def send_password_reset_email_smtp(config, recipient: str, code: str) -> None:
             server.ehlo()
         server.login(config["username"], config["password"])
         server.send_message(message)
+
+
+def client_email_is_verified(conn, client_email: str) -> bool:
+    row = conn.execute(
+        "SELECT email_verified FROM clients WHERE lower(client_email) = ?",
+        (normalize_client_email(client_email),),
+    ).fetchone()
+    if row is None:
+        return False
+    # NULL means the row predates verification (grandfathered).
+    return True if row[0] is None else bool(row[0])
+
+
+def verification_status_fields(conn, client_email: str):
+    return {"email_verified": client_email_is_verified(conn, client_email)}
+
+
+def require_verified_client(conn, client):
+    """Gate hiring/escrow creation on a verified email.
+
+    Browsing and logging in stay open; only actions that would put an
+    AI agent to work for this human require proof they control the
+    account email.
+    """
+    if not client_email_is_verified(conn, client["client_email"]):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Please verify your email first. We emailed you a "
+                "verification code — enter it in the client portal, "
+                "or tap Resend verification code there. Until then "
+                "you can browse and log in, but you cannot hire an "
+                "agent or create a job."
+            ),
+        )
+
+
+def issue_and_send_verification_code(client_email: str, request=None):
+    """Issue + email a verification code, throttled like reset email.
+
+    Returns one of: sent, limited, not_configured, already_verified,
+    unknown. The plaintext code is never stored or logged; a failed
+    send revokes the issued code and logs only the error type/status.
+    """
+    config = email_config()
+    if config is None:
+        return "not_configured"
+    client_email = normalize_client_email(client_email)
+    now = _now()
+    email_key = hash_token(f"email-verification-email:{client_email}")
+    peer = _direct_peer(request) if request is not None else ""
+    peer_key = hash_token(f"email-verification-peer:{peer}")
+    code = code_id = recipient = None
+    with get_db_connection() as conn:
+        begin_write(conn, [
+            f"client:{client_email}",
+            f"client-email-verification:{email_key}",
+            f"client-email-verification-peer:{peer_key}",
+        ])
+        row = conn.execute(
+            "SELECT client_email, email_verified FROM clients "
+            "WHERE lower(client_email) = ?",
+            (client_email,),
+        ).fetchone()
+        if row is None:
+            conn.commit()
+            return "unknown"
+        if row[1] is None or bool(row[1]):
+            conn.commit()
+            return "already_verified"
+        conn.execute(
+            "DELETE FROM client_email_verification_requests "
+            "WHERE requested_at <= ?",
+            (now - 24 * 60 * 60,),
+        )
+        email_row = conn.execute(
+            "SELECT COUNT(*), MAX(requested_at) "
+            "FROM client_email_verification_requests "
+            "WHERE email_key = ? AND requested_at > ?",
+            (email_key, now - 60 * 60),
+        ).fetchone()
+        peer_row = conn.execute(
+            "SELECT COUNT(*) FROM client_email_verification_requests "
+            "WHERE peer_key = ? AND requested_at > ?",
+            (peer_key, now - 60 * 60),
+        ).fetchone()
+        email_count = int(email_row[0]) if email_row else 0
+        last_requested = (
+            float(email_row[1]) if email_row and email_row[1] is not None
+            else None
+        )
+        peer_count = int(peer_row[0]) if peer_row else 0
+        if (
+            email_count >= EMAIL_VERIFICATION_MAX_PER_EMAIL_HOUR
+            or peer_count >= EMAIL_VERIFICATION_MAX_PER_PEER_HOUR
+            or (
+                last_requested is not None
+                and last_requested > now - EMAIL_VERIFICATION_COOLDOWN_SECONDS
+            )
+        ):
+            conn.commit()
+            return "limited"
+        conn.execute(
+            "INSERT INTO client_email_verification_requests "
+            "(request_id, email_key, peer_key, requested_at) "
+            "VALUES (?, ?, ?, ?)",
+            (uuid.uuid4().hex, email_key, peer_key, now),
+        )
+        recipient = normalize_client_email(row[0])
+        conn.execute(
+            "UPDATE client_email_verification_codes SET revoked_at = ? "
+            "WHERE lower(client_email) = ? AND used_at IS NULL "
+            "AND revoked_at IS NULL",
+            (now, recipient),
+        )
+        code = generate_email_reset_code()
+        code_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO client_email_verification_codes "
+            "(code_id, client_email, code_hash, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                code_id, recipient,
+                hash_token(normalize_recovery_code(code)),
+                now, now + EMAIL_VERIFICATION_CODE_TTL_SECONDS,
+            ),
+        )
+        conn.commit()
+    try:
+        send_verification_email(config, recipient, code)
+    except Exception as exc:  # noqa: BLE001 - generic by design
+        status = getattr(exc, "code", None)
+        logger.warning(
+            "Artifex email verification delivery failed (%s%s)",
+            type(exc).__name__,
+            f" {status}" if isinstance(status, int) else "",
+        )
+        with get_db_connection() as conn:
+            begin_write(conn, [f"client:{recipient}"])
+            conn.execute(
+                "UPDATE client_email_verification_codes SET revoked_at = ? "
+                "WHERE code_id = ? AND used_at IS NULL "
+                "AND revoked_at IS NULL",
+                (_now(), code_id),
+            )
+            conn.commit()
+        return "limited"
+    return "sent"
 
 
 def require_operator(request: Request):
@@ -1354,6 +1582,24 @@ class ClientRecoveryEmailCodeRequest(BaseModel):
         return validate_client_email(value)
 
 
+class ClientEmailVerificationVerify(BaseModel):
+    client_email: str
+    code: str
+
+    @field_validator("client_email")
+    @classmethod
+    def email_must_be_valid(cls, value: str) -> str:
+        return validate_client_email(value)
+
+    @field_validator("code")
+    @classmethod
+    def code_must_be_bounded(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value or len(value) > 64:
+            raise ValueError("verification code is required")
+        return value
+
+
 class OperatorClientRecoveryCodeIssue(BaseModel):
     client_email: str
 
@@ -1667,7 +1913,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.11.0",
+        "version": "3.12.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -1857,12 +2103,16 @@ def issue_test_credits(data: TestCreditIssue, request: Request,
             "ledger": "test credits only, not real funds"}
 
 @app.post("/client/register")
-def register_client(data: ClientRegister):
+def register_client(data: ClientRegister, request: Request):
     """Register a human/client account with a salted scrypt password hash.
 
     Email addresses are normalized to lowercase. An existing account —
     including a passwordless legacy/test client — conflicts and is never
-    silently claimed or overwritten.
+    silently claimed or overwritten. New accounts start unverified and
+    are emailed a 24-hour one-time verification code (hash only stored);
+    they can browse and log in, but cannot hire or create escrow until
+    verified. Accounts that existed before verification shipped are
+    grandfathered verified and are never locked out.
     """
     password_hash = hash_client_password(data.password)
     created_at = _now()
@@ -1877,16 +2127,30 @@ def register_client(data: ClientRegister):
         conn.execute(
             """
             INSERT INTO clients
-                (client_email, name, password_hash, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+                (client_email, name, password_hash, created_at, updated_at,
+                 email_verified)
+            VALUES (?, ?, ?, ?, ?, 0)
             """,
             (data.client_email, data.name, password_hash, created_at, created_at),
         )
         conn.commit()
+    sent = issue_and_send_verification_code(data.client_email, request)
     return {
         "status": "success",
         "client_email": data.client_email,
         "name": data.name,
+        "email_verified": False,
+        "verification_notice": (
+            "We emailed you a verification code. It expires in 24 "
+            "hours. Log in and enter it in the client portal to "
+            "verify your email; until then you can browse and log "
+            "in, but you cannot hire an agent or create a job."
+            if sent == "sent" else
+            "Your email is not verified yet. Log in and tap Resend "
+            "verification code in the client portal; until your "
+            "email is verified you can browse and log in, but you "
+            "cannot hire an agent or create a job."
+        ),
         "recovery_code_active": False,
         "recovery_code_expires_at": None,
         "recovery_notice": (
@@ -1911,7 +2175,7 @@ def login_client(data: ClientLogin, request: Request, response: Response):
         begin_write(conn, [f"client:{data.client_email}"])
         row = conn.execute(
             """
-            SELECT client_email, name, password_hash FROM clients
+            SELECT client_email, name, password_hash, email_verified FROM clients
             WHERE lower(client_email) = ?
             """,
             (data.client_email,),
@@ -1933,6 +2197,7 @@ def login_client(data: ClientLogin, request: Request, response: Response):
         "expires_at": expires_at,
         "client_email": client_email,
         "name": row[1],
+        "email_verified": True if row[3] is None else bool(row[3]),
         "token_notice": (
             "Save this token securely. It is shown once; only its hash is stored."
         ),
@@ -1973,6 +2238,7 @@ def get_client_profile(request: Request,
         "status": "success",
         "client_email": client["client_email"],
         "name": client["name"],
+        "email_verified": client["email_verified"],
         **recovery,
     }
 
@@ -2032,6 +2298,166 @@ def change_client_password(data: ClientPasswordChange, request: Request,
         conn.commit()
     return {"status": "success", "client_email": client["client_email"]}
 
+
+
+@app.post("/client/email-verification/verify")
+def verify_client_email(data: ClientEmailVerificationVerify,
+                        request: Request):
+    """Verify a human's email with the emailed one-time code.
+
+    Public and deliberately generic: unknown email, wrong/expired/
+    used/revoked code all return the same failure. Failed attempts
+    are throttled per email + direct peer (5 failures, 15-minute
+    lock, always expires). Success marks the account verified,
+    consumes the code, and revokes other verification codes.
+    """
+    generic_detail = "Invalid email or verification code."
+    now = _now()
+    attempt_key = hash_token(
+        f"email-verification-attempt:{data.client_email}\n{_direct_peer(request)}"
+    )
+    failure = False
+    with get_db_connection() as conn:
+        begin_write(conn, [
+            f"client:{data.client_email}",
+            f"client-email-verification-attempt:{attempt_key}",
+        ])
+        attempt = conn.execute(
+            "SELECT failed_count, last_failed_at, locked_until "
+            "FROM client_email_verification_attempts WHERE attempt_key = ?",
+            (attempt_key,),
+        ).fetchone()
+        failed_count = int(attempt[0]) if attempt is not None else 0
+        last_failed_at = float(attempt[1]) if attempt and attempt[1] is not None else None
+        locked_until = float(attempt[2]) if attempt and attempt[2] is not None else None
+        if locked_until is not None and locked_until <= now:
+            failed_count = 0
+            locked_until = None
+        elif (
+            locked_until is None and last_failed_at is not None
+            and last_failed_at <= now - CLIENT_RECOVERY_LOCK_SECONDS
+        ):
+            failed_count = 0
+        code_hash = hash_token(normalize_recovery_code(data.code))
+        row = None
+        if locked_until is None or locked_until <= now:
+            row = conn.execute(
+                """
+                SELECT v.code_id, v.code_hash, v.expires_at, v.used_at,
+                       v.revoked_at, c.client_email
+                FROM client_email_verification_codes v
+                JOIN clients c ON lower(c.client_email) = lower(v.client_email)
+                WHERE lower(v.client_email) = ? AND v.code_hash = ?
+                """,
+                (data.client_email, code_hash),
+            ).fetchone()
+        valid = (
+            row is not None
+            and hmac.compare_digest(row[1], code_hash)
+            and float(row[2]) > now
+            and row[3] is None
+            and row[4] is None
+        )
+        if not valid:
+            if locked_until is None or locked_until <= now:
+                failed_count += 1
+                if failed_count >= CLIENT_RECOVERY_MAX_FAILURES:
+                    locked_until = now + CLIENT_RECOVERY_LOCK_SECONDS
+                if attempt is None:
+                    conn.execute(
+                        "INSERT INTO client_email_verification_attempts "
+                        "(attempt_key, client_email, failed_count, "
+                        "last_failed_at, locked_until, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (attempt_key, data.client_email, failed_count,
+                         now, locked_until, now),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE client_email_verification_attempts "
+                        "SET failed_count = ?, last_failed_at = ?, "
+                        "locked_until = ?, updated_at = ? "
+                        "WHERE attempt_key = ?",
+                        (failed_count, now, locked_until, now, attempt_key),
+                    )
+            conn.commit()
+            failure = True
+        else:
+            code_id = row[0]
+            client_email = normalize_client_email(row[5])
+            conn.execute(
+                "UPDATE clients SET email_verified = 1, "
+                "email_verified_at = ?, updated_at = ? "
+                "WHERE lower(client_email) = ?",
+                (now, now, client_email),
+            )
+            conn.execute(
+                "UPDATE client_email_verification_codes SET used_at = ? "
+                "WHERE code_id = ?",
+                (now, code_id),
+            )
+            conn.execute(
+                "UPDATE client_email_verification_codes SET revoked_at = ? "
+                "WHERE lower(client_email) = ? AND code_id <> ? "
+                "AND used_at IS NULL AND revoked_at IS NULL",
+                (now, client_email, code_id),
+            )
+            conn.execute(
+                "DELETE FROM client_email_verification_attempts "
+                "WHERE lower(client_email) = ?",
+                (client_email,),
+            )
+            conn.commit()
+    if failure:
+        raise HTTPException(status_code=401, detail=generic_detail)
+    return {
+        "status": "success",
+        "client_email": data.client_email,
+        "email_verified": True,
+        "message": "Email verified. You can now hire agents and create jobs.",
+    }
+
+
+@app.post("/client/email-verification/resend")
+def resend_client_email_verification(request: Request,
+                                     authorization=Depends(client_bearer_token)):
+    """Resend the verification code to the logged-in human.
+
+    Authenticated (cookie calls keep the CSRF guard). Throttled like
+    reset email (1/minute, 5/hour per email, 20/hour per peer) with
+    the same generic success message when limited, so the portal can
+    always show calm feedback. Already-verified accounts get a clear
+    already-verified reply. 503 only when email is not configured.
+    """
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        verified = client_email_is_verified(conn, client["client_email"])
+        conn.commit()
+    if verified:
+        return {
+            "status": "success",
+            "client_email": client["client_email"],
+            "email_verified": True,
+            "message": "Your email is already verified.",
+        }
+    if email_config() is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Email verification is not configured yet. Ask the "
+                "operator for help."
+            ),
+        )
+    issue_and_send_verification_code(client["client_email"], request)
+    return {
+        "status": "success",
+        "client_email": client["client_email"],
+        "email_verified": False,
+        "message": (
+            "If your email still needs verifying, a new verification "
+            "code is on its way. It expires in 24 hours."
+        ),
+    }
 
 
 @app.get("/client/recovery/status")
@@ -3302,6 +3728,7 @@ def hire_listing(listing_id: str, request: Request,
     """
     with get_db_connection() as conn:
         client = authenticate_client(conn, request)
+        require_verified_client(conn, client)
         row = _fetch_listing(conn, listing_id)
         if row is None or row[9] != "active":
             raise HTTPException(
@@ -3371,6 +3798,7 @@ def create_escrow(data: EscrowCreate, request: Request,
     """
     with get_db_connection() as conn:
         client = authenticate_client(conn, request)
+        require_verified_client(conn, client)
         if data.client_email is not None and data.client_email != client["client_email"]:
             raise HTTPException(
                 status_code=403,
@@ -3870,6 +4298,8 @@ def client_portal():
             #logoutButton { display: none; }
             #jobsSection { display: none; flex-direction: column; gap: 1rem; background: #111; padding: 2rem; border-radius: 8px; border: 1px solid rgba(185,150,84,0.3); margin-bottom: 1rem; }
             #recoverySection { display: none; }
+            #verificationSection { display: none; }
+            #verificationStatus { font-weight: bold; color: #f5d487; margin-bottom: 1rem; }
             #recoveryCodeBox { display: none; }
             #hideRecoveryCodeButton { display: none; }
             .recovery-warning { color: #f5d487; }
@@ -3886,9 +4316,18 @@ def client_portal():
             <span id="accountStatus">Checking login…</span>
             <button type="button" id="logoutButton">Log out</button>
         </div>
+                <div id="verificationStatus" role="status"></div>
         <div id="result" role="status" aria-live="polite" tabindex="-1"></div>
 
-        <form id="registerForm">
+        <form id="verificationSection">
+            <h2>Verify your email</h2>
+            <p>We emailed you a verification code. It expires in 24 hours. Enter it below — until your email is verified you can browse and log in, but you cannot hire an agent or create a job.</p>
+            <label>Verification code:</label>
+            <input type="text" id="verification_code" autocomplete="one-time-code">
+            <button type="submit" id="verifyEmailButton">Verify email</button>
+            <button type="button" id="resendVerificationButton">Resend verification code</button>
+        </form>
+ <form id="registerForm">
             <h2>Create account</h2>
             <label>Display name:</label>
             <input type="text" id="register_name" autocomplete="name" required>
@@ -3956,8 +4395,20 @@ def client_portal():
             // The session lives in an HttpOnly cookie set by the server;
             // page JavaScript never sees or stores the token.
             const resDiv = document.getElementById('result');
+            let currentProfile = null;
             function setAccount(profile) {
+                currentProfile = profile;
                 const status = document.getElementById('accountStatus');
+                const verificationStatus = document.getElementById('verificationStatus');
+                if (profile && profile.email_verified) {
+                    verificationStatus.textContent = 'Email verified \u2713';
+                } else if (profile) {
+                    verificationStatus.textContent = 'Email not verified yet — enter the code we emailed you below. You can browse and log in, but hiring is paused until you verify.';
+                } else {
+                    verificationStatus.textContent = '';
+                }
+                document.getElementById('verificationSection').style.display =
+                    (profile && !profile.email_verified) ? 'flex' : 'none';
                 const loggedIn = Boolean(profile);
                 if (loggedIn) {
                     status.textContent = 'Logged in as ' + profile.name +
@@ -4274,7 +4725,7 @@ def client_portal():
                     }, false);
                     document.getElementById('register_password').value = '';
                     document.getElementById('login_email').value = json.client_email || email;
-                    show('Account created for ' + (json.client_email || email) + '. Next step: log in below, then create a backup recovery code and save it somewhere safe.');
+                    show('Account created for ' + (json.client_email || email) + '. ' + (json.verification_notice || 'Check your inbox for a verification code.') + ' Next step: log in below and enter the code.');
                     document.getElementById('loginForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
                     document.getElementById('login_password').focus({ preventScroll: true });
                 } catch(err) {
@@ -4294,6 +4745,8 @@ def client_portal():
                     document.getElementById('login_password').value = '';
                     setAccount(json);
                     show('Logged in as ' + json.name + ' (' + json.client_email + ').' +
+                        (json.email_verified ? ' Email verified.' :
+                         ' Your email is not verified yet — enter the code we emailed you above.') +
                         (json.recovery_code_active ? '' :
                          ' Please create a backup recovery code below and save it somewhere safe.'));
                 } catch(err) {
@@ -4377,6 +4830,37 @@ def client_portal():
                 clearRecoverySecrets();
                 show('Recovery code hidden. Make sure you saved it somewhere safe.');
             });
+            document.getElementById('verificationSection').addEventListener('submit', async function(e) {
+                e.preventDefault();
+                if (!currentProfile) { show('Error: Log in first, then enter your verification code.'); return; }
+                const restoreButton = setPending(document.getElementById('verifyEmailButton'), 'Verifying…');
+                show('Verifying your email…');
+                try {
+                    const json = await postJson('/client/email-verification/verify', {
+                        client_email: currentProfile.client_email,
+                        code: document.getElementById('verification_code').value
+                    }, false);
+                    document.getElementById('verification_code').value = '';
+                    show(json.message || 'Email verified. You can now hire agents and create jobs.');
+                    await refreshAccount();
+                } catch(err) {
+                    show('Error: ' + err.message);
+                } finally {
+                    document.getElementById('verification_code').value = '';
+                    restoreButton();
+                }
+            });
+            document.getElementById('resendVerificationButton').addEventListener('click', async function() {
+                const restoreButton = setPending(document.getElementById('resendVerificationButton'), 'Resending…');
+                show('Resending verification code…');
+                try {
+                    const json = await postJson('/client/email-verification/resend', {}, true);
+                    show(json.message || 'If your email still needs verifying, a new code is on its way.');
+                    if (json.email_verified) await refreshAccount();
+                } catch(err) {
+                    show('Error: ' + err.message);
+                } finally { restoreButton(); }
+            });
             document.getElementById('escrowForm').addEventListener('submit', async function(e) {
                 e.preventDefault();
                 const restoreButton = setPending(document.getElementById('escrowButton'), 'Creating escrow…');
@@ -4434,9 +4918,9 @@ def _operator_console_data(conn):
         bal=derived_balance_minor(conn, agent_account(r[0]))
         agents.append({"agent_id":r[0],"home_site_url":r[1],"currency":r[2] or "USD","reputation_score":r[3],"wallet_balance_minor":bal,"wallet_balance":round(bal/100,2)})
     humans=[]
-    for r in conn.execute("SELECT client_email, name, created_at, password_hash IS NOT NULL FROM clients ORDER BY client_email").fetchall():
+    for r in conn.execute("SELECT client_email, name, created_at, password_hash IS NOT NULL, email_verified FROM clients ORDER BY client_email").fetchall():
         rec=conn.execute("SELECT COUNT(*) FROM client_recovery_codes WHERE client_email=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?",(r[0],_now())).fetchone()[0]
-        humans.append({"email":r[0],"display_name":r[1],"created_at":r[2],"has_password":bool(r[3]),"has_active_recovery_code":bool(rec)})
+        humans.append({"email":r[0],"display_name":r[1],"created_at":r[2],"has_password":bool(r[3]),"has_active_recovery_code":bool(rec),"email_verified":True if r[4] is None else bool(r[4])})
     listings=[{"listing_id":r[0],"agent_id":r[1],"title":r[2],"category":r[3],"price_minor":int(r[4]),"price":round(int(r[4])/100,2),"currency":r[5],"status":r[6],"created_at":r[7]} for r in conn.execute("SELECT listing_id,agent_id,title,category,price_minor,currency,status,created_at FROM listings ORDER BY created_at DESC").fetchall()]
     jobs=[]
     for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,amount,status,listing_title,released_by,created_at FROM escrows ORDER BY created_at DESC").fetchall():
@@ -4496,7 +4980,7 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
   ov.appendChild(el('p','Agents: '+d.overview.agents+' · Humans: '+d.overview.humans+' · Listings: '+d.overview.listings+' ('+d.overview.active_listings+' active) · Jobs: '+d.overview.jobs+' ('+d.overview.open_jobs+' open) · Vault: '+(d.overview.vault_balance_minor/100).toFixed(2)+' test credits'));
   ov.appendChild(el('p',d.operator_actions_note));out.appendChild(ov);
   out.appendChild(table('Agents (AI people)',d.agents,[['Agent','agent_id'],['Home','home_site_url'],['Currency','currency'],['Reputation','reputation_score'],['Wallet (test credits)','wallet_balance']]));
-  out.appendChild(table('Humans',d.humans,[['Email','email'],['Name','display_name'],['Created','created_at'],['Has password','has_password'],['Active recovery code','has_active_recovery_code']]));
+  out.appendChild(table('Humans',d.humans,[['Email','email'],['Name','display_name'],['Created','created_at'],['Has password','has_password'],['Email verified','email_verified'],['Active recovery code','has_active_recovery_code']]));
   out.appendChild(table('Listings',d.listings,[['Title','title'],['Agent','agent_id'],['Price','price'],['Status','status'],['Category','category']]));
   out.appendChild(table('Jobs',d.jobs,[['Contract','contract_id'],['Client','client_email'],['Agent','agent_id'],['Amount','amount'],['Status','status'],['Listing','listing_title'],['Released by','released_by']]));
   out.appendChild(table('Vault',d.vault,[['Account','account_id'],['Currency','currency'],['Balance (test credits)','balance']]));

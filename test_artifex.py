@@ -45,6 +45,14 @@ def register_client(email=None, name="Test Client", password=CLIENT_PASSWORD):
         json={"client_email": email, "name": name, "password": password},
     )
     assert registered.status_code == 200, registered.text
+    # Most tests model an already-verified human; verification itself
+    # is covered by dedicated tests using raw registration.
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE clients SET email_verified = 1 WHERE lower(client_email) = ?",
+            (email.lower(),),
+        )
+        conn.commit()
     logged_in = client.post(
         "/client/login", json={"client_email": email, "password": password}
     )
@@ -860,7 +868,7 @@ def test_client_portal_feedback_is_visible_and_immediate():
     # Register success clears the password, prefills login, and says next step.
     assert "document.getElementById('register_password').value = ''" in html
     assert "document.getElementById('login_email').value" in html
-    assert "Next step: log in below, then create a backup recovery code" in html
+    assert "Next step: log in below and enter the code" in html
     # Non-JSON / network failures still produce visible feedback.
     assert "Could not reach Artifex." in html
     assert "response.text()" in html
@@ -890,6 +898,9 @@ def test_client_cookie_session_persists_and_logout_clears_it():
               "password": CLIENT_PASSWORD},
     )
     assert registered.status_code == 200, registered.text
+    with artifex_core.get_db_connection() as conn:
+        conn.execute("UPDATE clients SET email_verified = 1 WHERE lower(client_email) = ?", (email.lower(),))
+        conn.commit()
 
     logged_in = browser.post(
         "/client/login",
@@ -1208,7 +1219,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.11.1"
+    assert spec["info"]["version"] == "3.12.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1510,7 +1521,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.11.1"
+    assert spec["info"]["version"] == "3.12.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1814,7 +1825,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.11.1"
+    assert spec["info"]["version"] == "3.12.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2280,7 +2291,10 @@ def configure_fake_smtp(monkeypatch, port="587", tls=None):
 
 
 def sent_messages():
-    return [m for server in FakeSMTP.instances for m in server.messages]
+    # Reset-email tests count reset mail only; registration also sends
+    # a verification email through the same fake transport.
+    return [m for server in FakeSMTP.instances for m in server.messages
+            if m["Subject"] == "Artifex password reset code"]
 
 
 def code_from_email(message):
@@ -2539,7 +2553,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.11.1"
+    assert spec["info"]["version"] == "3.12.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -2582,6 +2596,11 @@ def configure_fake_brevo(monkeypatch, fail=False):
     return calls
 
 
+def brevo_calls_with_subject(calls, subject):
+    return [c for c in calls
+            if json.loads(c[0].data.decode("utf-8"))["subject"] == subject]
+
+
 def test_email_reset_brevo_https_success_payload_and_headers(monkeypatch):
     # SMTP also configured: Brevo HTTPS must be preferred (Render free
     # blocks SMTP ports), and SMTP must not be touched.
@@ -2591,8 +2610,9 @@ def test_email_reset_brevo_https_success_payload_and_headers(monkeypatch):
     response = request_email_code(email)
     assert response.status_code == 200, response.text
     assert sent_messages() == []
-    assert len(calls) == 1
-    request, timeout = calls[0]
+    reset_calls = brevo_calls_with_subject(calls, 'Artifex password reset code')
+    assert len(reset_calls) == 1
+    request, timeout = reset_calls[0]
     assert request.full_url == "https://api.brevo.com/v3/smtp/email"
     assert request.get_method() == "POST"
     assert request.headers.get("Api-key") == "fake-brevo-api-key"
@@ -2623,8 +2643,9 @@ def test_email_reset_brevo_failure_generic_and_code_revoked(
         response = request_email_code(email)
     assert response.status_code == 200, response.text
     assert response.json()["message"].startswith("If an account exists")
-    assert len(calls) == 1
-    payload = json.loads(calls[0][0].data.decode("utf-8"))
+    reset_calls = brevo_calls_with_subject(calls, 'Artifex password reset code')
+    assert len(reset_calls) == 1
+    payload = json.loads(reset_calls[0][0].data.decode("utf-8"))
     code = re.search(
         r"\b[0-9A-Z]{5}-[0-9A-Z]{5}\b", payload["textContent"]
     ).group(0)
@@ -2723,3 +2744,120 @@ def test_postgres_sql_escapes_literal_percent():
         "AND account_id <> %s"
     )
     assert captured["params"] == ("vault:EUR",)
+
+
+# --- Email verification tests ---
+
+def raw_register(email=None, name="Verify Client"):
+    email = email or f"{unique('verify')}@example.com"
+    r = client.post("/client/register", json={
+        "client_email": email, "name": name, "password": CLIENT_PASSWORD})
+    assert r.status_code == 200, r.text
+    client.cookies.clear()
+    return email, r
+
+
+def login(email):
+    r = client.post("/client/login", json={
+        "client_email": email, "password": CLIENT_PASSWORD})
+    assert r.status_code == 200, r.text
+    client.cookies.clear()
+    return r.json()["access_token"], r
+
+
+def code_from_brevo_call(call):
+    payload = json.loads(call[0].data.decode("utf-8"))
+    assert payload["subject"] == "Artifex email verification code"
+    assert "expires in 24 hours" in payload["textContent"]
+    return re.search(r"\b[0-9A-Z]{5}-[0-9A-Z]{5}\b",
+                     payload["textContent"]).group(0)
+
+
+def test_email_verification_register_gate_and_verify(monkeypatch):
+    calls = configure_fake_brevo(monkeypatch)
+    agent_id, agent_token = register_agent()
+    listing = client.post("/agent/listings", headers=auth(agent_token), json={
+        "title": "Verify Gate Listing", "description": "d",
+        "category": "verification", "price_minor": 1000,
+        "delivery_estimate": "48 hours"})
+    listing_id = listing.json()["listing"]["listing_id"]
+    email, registered = raw_register()
+    assert registered.json()["email_verified"] is False
+    assert len(calls) == 1
+    code = code_from_brevo_call(calls[0])
+    assert code not in registered.text
+    token, logged = login(email)
+    assert logged.json()["email_verified"] is False
+    profile = client.get("/client/profile", headers=auth(token))
+    assert profile.json()["email_verified"] is False
+    assert client.get("/listings").status_code == 200
+    hire = client.post(f"/client/listings/{listing_id}/hire",
+                       headers=auth(token), json={})
+    assert hire.status_code == 403 and "verify your email" in hire.text.lower()
+    escrow = client.post("/escrow/create", headers=auth(token),
+                         json={"agent_id": agent_id, "amount": 10})
+    assert escrow.status_code == 403
+    wrong = client.post("/client/email-verification/verify",
+                        json={"client_email": email, "code": "AAAAA-AAAAA"})
+    unknown = client.post("/client/email-verification/verify",
+                          json={"client_email": "nobody@example.com",
+                                "code": code})
+    assert wrong.status_code == unknown.status_code == 401
+    assert wrong.json() == unknown.json()
+    ok = client.post("/client/email-verification/verify",
+                     json={"client_email": email, "code": code.lower()})
+    assert ok.status_code == 200 and ok.json()["email_verified"] is True
+    reuse = client.post("/client/email-verification/verify",
+                        json={"client_email": email, "code": code})
+    assert reuse.status_code == 401
+    hire2 = client.post(f"/client/listings/{listing_id}/hire",
+                        headers=auth(token), json={})
+    assert hire2.status_code == 200, hire2.text
+    data = client.get("/operator/console/data", headers=OPERATOR)
+    human = next(h for h in data.json()["humans"] if h["email"] == email)
+    assert human["email_verified"] is True
+    assert code not in data.text and "code_hash" not in data.text.lower()
+    html = client.get("/client/portal").text
+    assert "verificationSection" in html and "Resend verification code" in html
+    assert "Email not verified yet" in html
+
+
+def test_email_verification_expired_and_resend_throttle(monkeypatch):
+    calls = configure_fake_brevo(monkeypatch)
+    email, _ = raw_register()
+    assert len(calls) == 1
+    token, _ = login(email)
+    resend = client.post("/client/email-verification/resend",
+                         headers=auth(token), json={})
+    assert resend.status_code == 200 and len(calls) == 1
+    assert "on its way" in resend.json()["message"]
+    assert client.post("/client/email-verification/resend",
+                       json={}).status_code == 401
+    code = code_from_brevo_call(calls[0])
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE client_email_verification_codes SET expires_at = ? "
+            "WHERE lower(client_email) = ?",
+            (artifex_core._now() - 1, email))
+        conn.commit()
+    expired = client.post("/client/email-verification/verify",
+                          json={"client_email": email, "code": code})
+    assert expired.status_code == 401
+
+
+def test_email_verification_existing_accounts_grandfathered(tmp_path):
+    import sqlite3 as _sqlite3
+    db = tmp_path / "old.db"
+    raw = _sqlite3.connect(db)
+    raw.execute("CREATE TABLE clients (client_email TEXT PRIMARY KEY, name TEXT)")
+    raw.execute("INSERT INTO clients VALUES ('lyn@example.com', 'Lyn')")
+    raw.commit(); raw.close()
+    conn = artifex_core.DatabaseConnection(
+        "sqlite", _sqlite3.connect(db, isolation_level=None))
+    artifex_core.ensure_schema(conn)
+    row = conn.execute(
+        "SELECT email_verified FROM clients WHERE client_email='lyn@example.com'"
+    ).fetchone()
+    assert row[0] == 1
+    assert artifex_core.client_email_is_verified(conn, "lyn@example.com")
+    conn.close()
