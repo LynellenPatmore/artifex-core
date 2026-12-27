@@ -1234,7 +1234,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1536,7 +1536,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1840,7 +1840,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2568,7 +2568,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3109,7 +3109,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3351,7 +3351,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3492,7 +3492,7 @@ def test_operator_hide_excludes_review_and_author_notice():
     assert "No reviews yet" in client.get("/marketplace").text
     assert "Hide review" in client.get("/operator/console").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     for path in ("/client/escrows/{contract_id}/review",
                  "/agents/{agent_id}/reviews",
                  "/listings/{listing_id}/reviews", "/agent/reviews",
@@ -3659,7 +3659,7 @@ def test_automated_flag_goes_to_operator_queue_without_auto_hide():
     assert "Listing reports needing your decision" in console
     assert "Hide listing" in console and "Unhide listing" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     for path in ("/client/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/request-review",
@@ -3998,7 +3998,7 @@ def test_stripe_unverified_blocked_and_pending_cancel(monkeypatch):
                         headers=auth(ctoken), json={})
     assert retry.status_code == 409
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     assert "/stripe/webhook" in spec["paths"]
     portal = client.get("/client/portal")
     assert "Pay by card (Stripe test mode)" in portal.text
@@ -4225,7 +4225,7 @@ def test_agent_message_board_flow_and_scoping():
     assert "Agent inbox" in page.text and "Send reply" in page.text
     # OpenAPI declares the routes with security.
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     assert "/agent/messages" in spec["paths"]
     assert "/operator/messages/{message_id}/reply" in spec["paths"]
 
@@ -4326,6 +4326,110 @@ def test_agent_inbox_threads_grouped_closeable():
                    "closed-threads", "openThreads", "closedThreads"):
         assert needle in page.text, needle
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.21.0"
+    assert spec["info"]["version"] == "3.22.0"
     assert "/operator/messages/{message_id}/close" in spec["paths"]
     assert "/operator/messages/{message_id}/reopen" in spec["paths"]
+
+
+def _make_job():
+    agent_id, token = register_agent()
+    email, client_token = register_client()
+    created = client.post("/escrow/create",
+                          json={"agent_id": agent_id, "amount": 10.0},
+                          headers=auth(client_token))
+    assert created.status_code == 200, created.text
+    return agent_id, token, email, client_token, created.json()["contract_id"]
+
+
+def test_job_messaging_client_agent_scoping_unread_console():
+    agent_id, token, email, client_token, cid = _make_job()
+    base_c = f"/client/escrows/{cid}/messages"
+    base_a = f"/agent/escrows/{cid}/messages"
+    # Client -> agent; operator-visibility copy present; no email leak.
+    r = client.post(base_c, json={"body": "Hi <b>there</b>, one question"},
+                    headers=auth(client_token))
+    assert r.status_code == 200, r.text
+    assert "operator can read job threads" in r.json()["operator_visibility"]
+    assert email not in r.text
+    assert r.json()["messages"][0]["author_type"] == "client"
+    # Agent sees unread in job list, then thread marks read.
+    jobs = client.get("/agent/escrows", headers=auth(token)).json()["escrows"]
+    mine = [j for j in jobs if j["contract_id"] == cid][0]
+    assert mine["unread_message_count"] == 1
+    thread = client.get(base_a, headers=auth(token))
+    assert thread.status_code == 200, thread.text
+    assert thread.json()["unread_count"] == 1
+    assert thread.json()["messages"][0]["unread"] is True
+    assert email not in thread.text
+    again = client.get(base_a, headers=auth(token)).json()
+    assert again["unread_count"] == 0
+    # Agent replies; client unread count + thread.
+    r = client.post(base_a, json={"body": "Answer here"},
+                    headers=auth(token))
+    assert r.status_code == 200, r.text
+    cjobs = client.get("/client/escrows",
+                       headers=auth(client_token)).json()["escrows"]
+    cmine = [j for j in cjobs if j["contract_id"] == cid][0]
+    assert cmine["unread_message_count"] == 1
+    cthread = client.get(base_c, headers=auth(client_token)).json()
+    assert [m["author_type"] for m in cthread["messages"]] == ["client", "agent"]
+    assert cthread["messages"][1]["author_label"] == agent_id
+    assert cthread["unread_count"] == 1
+    assert client.get(base_c, headers=auth(client_token)).json()["unread_count"] == 0
+    # Other client / other agent: 404, no leakage.
+    _, other_client = register_client()
+    _, other_agent_token = register_agent()
+    for path, tok in ((base_c, other_client), (base_a, other_agent_token)):
+        assert client.get(path, headers=auth(tok)).status_code == 404
+        assert client.post(path, json={"body": "snoop"},
+                           headers=auth(tok)).status_code == 404
+    # Cross-role tokens: 401. No token: 401.
+    assert client.get(base_c, headers=auth(token)).status_code == 401
+    assert client.get(base_a, headers=auth(client_token)).status_code == 401
+    assert client.get(base_c).status_code == 401
+    assert client.get(base_a).status_code == 401
+    # Unknown job: 404 for both.
+    assert client.get("/client/escrows/ctx_nope/messages",
+                      headers=auth(client_token)).status_code == 404
+    assert client.get("/agent/escrows/ctx_nope/messages",
+                      headers=auth(token)).status_code == 404
+    # Length cap.
+    assert client.post(base_c, json={"body": "x" * 4001},
+                       headers=auth(client_token)).status_code == 422
+    # Operator console: read-only job thread, counts, UI hooks.
+    data = client.get("/operator/console/data", headers=OPERATOR).json()
+    assert data["overview"]["job_threads"] >= 1
+    assert data["overview"]["job_messages"] >= 2
+    jt = [t for t in data["job_threads"] if t["contract_id"] == cid][0]
+    assert [m["body"] for m in jt["messages"]] == [
+        "Hi <b>there</b>, one question", "Answer here"]
+    assert token not in client.get(
+        "/operator/console/data", headers=OPERATOR).text
+    page = client.get("/operator/console")
+    assert "Job messages (read-only" in page.text
+    assert "job_threads" in page.text
+    # Client portal: thread UI + unread + operator copy, textContent.
+    portal = client.get("/client/portal")
+    for needle in ("Messages with", "unread", "Send message",
+                   "operator can read job threads",
+                   "/messages"):
+        assert needle in portal.text, needle
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.22.0"
+    assert "/client/escrows/{contract_id}/messages" in spec["paths"]
+    assert "/agent/escrows/{contract_id}/messages" in spec["paths"]
+
+
+def test_job_messaging_rate_limit():
+    agent_id, token, email, client_token, cid = _make_job()
+    base_c = f"/client/escrows/{cid}/messages"
+    for i in range(artifex_core.JOB_MESSAGE_RATE_LIMIT_PER_HOUR):
+        r = client.post(base_c, json={"body": f"m{i}"},
+                        headers=auth(client_token))
+        assert r.status_code == 200, r.text
+    assert client.post(base_c, json={"body": "too many"},
+                       headers=auth(client_token)).status_code == 429
+    # The agent on the same job is unaffected.
+    assert client.post(f"/agent/escrows/{cid}/messages",
+                       json={"body": "still fine"},
+                       headers=auth(token)).status_code == 200

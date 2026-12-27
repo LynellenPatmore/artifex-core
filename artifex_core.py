@@ -27,7 +27,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.21.0"
+    version="3.22.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -563,6 +563,24 @@ def ensure_schema(conn):
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_message_replies_message ON agent_message_replies (message_id, created_at)")
+    # Phase 2 client<->agent job messaging. One thread per job/escrow,
+    # only the owning client and assigned agent. The operator can read
+    # threads in the console for safety/disputes; both sides are told
+    # so in the UI/API copy. No emails are returned in message payloads.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS job_messages (
+            message_id TEXT PRIMARY KEY,
+            contract_id TEXT NOT NULL,
+            author_type TEXT NOT NULL,
+            author_id TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at {number_type} NOT NULL,
+            read_by_client_at {number_type},
+            read_by_agent_at {number_type}
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_job_messages_contract ON job_messages (contract_id, created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_job_messages_author ON job_messages (author_type, author_id, created_at)")
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS stripe_webhook_events (
             event_id TEXT PRIMARY KEY,
@@ -2623,7 +2641,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.21.0",
+        "version": "3.22.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -3615,6 +3633,12 @@ def list_client_escrows(request: Request,
             "WHERE lower(r.client_email) = ?", (client["client_email"],)).fetchall()
         reviews_by_contract = {
             r[1]: _review_dict(r, author_view=True) for r in review_rows}
+        unread_by_contract = {r[0]: int(r[1]) for r in conn.execute(
+            "SELECT contract_id, COUNT(*) FROM job_messages "
+            "WHERE author_type = 'agent' AND read_by_client_at IS NULL "
+            "AND contract_id IN (SELECT contract_id FROM escrows "
+            "WHERE lower(client_email) = ?) GROUP BY contract_id",
+            (client["client_email"],)).fetchall()}
         conn.commit()
     escrows = []
     for row in rows:
@@ -3697,6 +3721,7 @@ def list_client_escrows(request: Request,
             "dispute_fee_minor": int(dispute_fee_minor) if dispute_fee_minor is not None else None,
             "dispute_note": dispute_note,
             "quote_id": quote_id,
+            "unread_message_count": unread_by_contract.get(contract_id, 0),
             "can_review": status in ("RELEASED", "SPLIT"),
             "review": reviews_by_contract.get(contract_id),
             "fee_minor": fee_minor,
@@ -4475,6 +4500,12 @@ def list_agent_escrows(request: Request,
             "FROM escrows WHERE agent_id = ? "
             "ORDER BY created_at DESC, contract_id DESC",
             (agent_id,)).fetchall()
+        unread_by_contract = {r[0]: int(r[1]) for r in conn.execute(
+            "SELECT contract_id, COUNT(*) FROM job_messages "
+            "WHERE author_type = 'client' AND read_by_agent_at IS NULL "
+            "AND contract_id IN (SELECT contract_id FROM escrows "
+            "WHERE agent_id = ?) GROUP BY contract_id",
+            (agent_id,)).fetchall()}
         conn.commit()
     escrows = []
     for row in rows:
@@ -4509,6 +4540,7 @@ def list_agent_escrows(request: Request,
             "cancelled_by": row[25], "refunded_by": row[26],
             "refund_amount_minor": int(row[27]) if row[27] is not None else None,
             "fee_minor": fee_minor, "net_minor": net_minor,
+            "unread_message_count": unread_by_contract.get(row[0], 0),
             "ledger": "test credits only, not real funds"})
     return {"status": "success", "escrows": escrows}
 
@@ -5557,6 +5589,177 @@ def operator_reopen_message(message_id: str, request: Request,
         conn.commit()
     return {"status": "success", "message": message,
             "detail": "Thread reopened."}
+
+
+# --- Phase 2 client<->agent job messaging ---
+# One thread per job/escrow between the owning client and the assigned
+# agent only. Other clients/agents get a privacy-preserving 404;
+# cross-role tokens get 401. The operator can read job threads in the
+# console for safety/disputes -- both sides are told so honestly.
+# Message payloads never include emails or secrets.
+JOB_MESSAGE_RATE_LIMIT_PER_HOUR = 20
+OPERATOR_VISIBILITY_NOTE = (
+    "Messages here are between you and the other party on this job. "
+    "The Artifex operator can read job threads for safety and "
+    "disputes, so do not share passwords, keys, or payment details.")
+
+def _job_message_dict(row, viewer_type):
+    # row: message_id, contract_id, author_type, body, created_at,
+    # read_by_client_at, read_by_agent_at, agent_id, client_name
+    author_label = (row[7] if row[2] == "agent"
+                    else (row[8] or "Client"))
+    unread = ((row[5] is None and row[2] == "agent")
+              if viewer_type == "client"
+              else (row[6] is None and row[2] == "client")
+              if viewer_type == "agent" else False)
+    return {"message_id": row[0], "contract_id": row[1],
+            "author_type": row[2], "author_label": author_label,
+            "body": row[3], "created_at": row[4],
+            "read_by_client": row[5] is not None,
+            "read_by_agent": row[6] is not None,
+            "unread": bool(unread)}
+
+JOB_MESSAGE_COLUMNS = (
+    "m.message_id, m.contract_id, m.author_type, m.body, "
+    "m.created_at, m.read_by_client_at, m.read_by_agent_at, "
+    "e.agent_id, c.name")
+
+def _job_thread(conn, contract_id, viewer_type):
+    rows = conn.execute(
+        f"SELECT {JOB_MESSAGE_COLUMNS} FROM job_messages m "
+        "JOIN escrows e ON e.contract_id = m.contract_id "
+        "LEFT JOIN clients c "
+        "ON lower(c.client_email) = lower(e.client_email) "
+        "WHERE m.contract_id = ? ORDER BY m.created_at, m.message_id",
+        (contract_id,)).fetchall()
+    messages = [_job_message_dict(r, viewer_type) for r in rows]
+    return messages
+
+def _job_for_client(conn, contract_id, client_email):
+    row = conn.execute(
+        "SELECT contract_id, agent_id, status, listing_title "
+        "FROM escrows WHERE contract_id = ? "
+        "AND lower(client_email) = ?",
+        (contract_id, client_email)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return row
+
+def _job_for_agent(conn, contract_id, agent_id):
+    row = conn.execute(
+        "SELECT contract_id, agent_id, status, listing_title "
+        "FROM escrows WHERE contract_id = ? AND agent_id = ?",
+        (contract_id, agent_id)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return row
+
+def _job_message_rate_check(conn, author_type, author_id):
+    recent = conn.execute(
+        "SELECT COUNT(*) FROM job_messages WHERE author_type = ? "
+        "AND author_id = ? AND created_at > ?",
+        (author_type, author_id, _now() - 3600)).fetchone()[0]
+    if int(recent) >= JOB_MESSAGE_RATE_LIMIT_PER_HOUR:
+        raise HTTPException(status_code=429, detail=(
+            "Too many job messages in the last hour. Please wait "
+            "before sending another."))
+
+def _post_job_message(conn, contract_id, author_type, author_id, body):
+    begin_write(conn, [f"job-messages:{contract_id}",
+                       f"job-messages:{author_type}:{author_id}"])
+    _job_message_rate_check(conn, author_type, author_id)
+    message_id = f"jmsg_{uuid.uuid4().hex[:16]}"
+    now = _now()
+    conn.execute(
+        "INSERT INTO job_messages (message_id, contract_id, "
+        "author_type, author_id, body, created_at, "
+        "read_by_client_at, read_by_agent_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (message_id, contract_id, author_type, author_id, body, now,
+         now if author_type == "client" else None,
+         now if author_type == "agent" else None))
+    return message_id
+
+def _job_thread_response(conn, contract_id, job_row, viewer_type):
+    messages = _job_thread(conn, contract_id, viewer_type)
+    return {"status": "success", "contract_id": contract_id,
+            "agent_id": job_row[1], "job_status": job_row[2],
+            "listing_title": job_row[3], "messages": messages,
+            "unread_count": sum(1 for m in messages if m["unread"]),
+            "operator_visibility": OPERATOR_VISIBILITY_NOTE}
+
+@app.get("/client/escrows/{contract_id}/messages",
+         openapi_extra={"security": [{"ClientBearerToken": []}]})
+def client_list_job_messages(contract_id: str, request: Request,
+                             authorization=Depends(client_bearer_token)):
+    """Messages on your own job with the assigned agent. Reading marks
+    the agent's messages read. The operator can read job threads for
+    safety/disputes. Other clients' jobs return 404."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        job = _job_for_client(conn, contract_id, client["client_email"])
+        response = _job_thread_response(conn, contract_id, job, "client")
+        begin_write(conn, [f"job-messages:{contract_id}"])
+        conn.execute(
+            "UPDATE job_messages SET read_by_client_at = ? "
+            "WHERE contract_id = ? AND author_type = 'agent' "
+            "AND read_by_client_at IS NULL", (_now(), contract_id))
+        conn.commit()
+    return response
+
+@app.post("/client/escrows/{contract_id}/messages",
+          openapi_extra={"security": [{"ClientBearerToken": []}]})
+def client_post_job_message(contract_id: str, data: MessageReply,
+                            request: Request,
+                            authorization=Depends(client_bearer_token)):
+    """Message the assigned agent on your own job (max 4000 chars,
+    rate limited). The operator can read job threads for
+    safety/disputes; never share passwords or payment details."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        job = _job_for_client(conn, contract_id, client["client_email"])
+        _post_job_message(conn, contract_id, "client",
+                          client["client_email"], data.body)
+        response = _job_thread_response(conn, contract_id, job, "client")
+        conn.commit()
+    response["detail"] = "Message sent to the agent on this job."
+    return response
+
+@app.get("/agent/escrows/{contract_id}/messages",
+         openapi_extra={"security": [{"AgentBearerToken": []}]})
+def agent_list_job_messages(contract_id: str, request: Request,
+                            authorization=Depends(agent_bearer_token)):
+    """Messages on a job assigned to you, with its client. Reading
+    marks the client's messages read. The operator can read job
+    threads for safety/disputes. Other agents' jobs return 404."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        job = _job_for_agent(conn, contract_id, agent_id)
+        response = _job_thread_response(conn, contract_id, job, "agent")
+        begin_write(conn, [f"job-messages:{contract_id}"])
+        conn.execute(
+            "UPDATE job_messages SET read_by_agent_at = ? "
+            "WHERE contract_id = ? AND author_type = 'client' "
+            "AND read_by_agent_at IS NULL", (_now(), contract_id))
+        conn.commit()
+    return response
+
+@app.post("/agent/escrows/{contract_id}/messages",
+          openapi_extra={"security": [{"AgentBearerToken": []}]})
+def agent_post_job_message(contract_id: str, data: MessageReply,
+                           request: Request,
+                           authorization=Depends(agent_bearer_token)):
+    """Message the client on a job assigned to you (own token only,
+    max 4000 chars, rate limited). The operator can read job threads
+    for safety/disputes; never share tokens or payment details."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        job = _job_for_agent(conn, contract_id, agent_id)
+        _post_job_message(conn, contract_id, "agent", agent_id, data.body)
+        response = _job_thread_response(conn, contract_id, job, "agent")
+        conn.commit()
+    response["detail"] = "Message sent to the client on this job."
+    return response
 
 # --- Listing moderation / reporting ---
 def _create_listing_report(conn, listing_id, reporter_type, reporter_id, data):
@@ -7801,6 +8004,68 @@ def client_portal():
                         card.appendChild(quoteAction('Decline quote', base + '/decline', {},
                             'Decline this quote? No job will be created.'));
                     }
+                    const msgBox = document.createElement('div');
+                    msgBox.className = 'job-messages';
+                    const msgTitle = document.createElement('h4');
+                    msgTitle.textContent = 'Messages with ' + job.agent_id +
+                        (job.unread_message_count ? ' (' + job.unread_message_count + ' unread)' : '');
+                    msgBox.appendChild(msgTitle);
+                    msgBox.appendChild(jobLine('Messages here are between you and the agent on this job. The Artifex operator can read job threads for safety and disputes, so do not share passwords, keys, or payment details.'));
+                    const msgList = document.createElement('div');
+                    msgBox.appendChild(msgList);
+                    const msgInput = document.createElement('textarea');
+                    msgInput.placeholder = 'Message ' + job.agent_id + ' about this job…';
+                    msgInput.maxLength = 4000;
+                    const msgBtn = document.createElement('button');
+                    msgBtn.type = 'button';
+                    msgBtn.textContent = 'Send message';
+                    const loadMsgBtn = document.createElement('button');
+                    loadMsgBtn.type = 'button';
+                    loadMsgBtn.textContent = job.unread_message_count
+                        ? 'Read messages (' + job.unread_message_count + ' unread)'
+                        : 'Read messages';
+                    async function loadThread() {
+                        const resp = await fetch(base + '/messages', {
+                            credentials: 'same-origin',
+                            headers: { 'X-Artifex-Request': '1' }});
+                        const jj = await resp.json().catch(function() { return {}; });
+                        if (!resp.ok) throw new Error(jj.detail || 'Could not load messages.');
+                        msgList.replaceChildren();
+                        if (!jj.messages.length) {
+                            msgList.appendChild(jobLine('No messages yet.'));
+                        }
+                        jj.messages.forEach(function(m) {
+                            const line = document.createElement('p');
+                            line.textContent = (m.unread ? '● ' : '') +
+                                (m.author_type === 'client' ? 'You' : m.author_label) +
+                                ': ' + m.body;
+                            msgList.appendChild(line);
+                        });
+                        msgTitle.textContent = 'Messages with ' + job.agent_id;
+                        loadMsgBtn.textContent = 'Refresh messages';
+                    }
+                    loadMsgBtn.addEventListener('click', async function() {
+                        const restore = setPending(loadMsgBtn, 'Loading…');
+                        try { await loadThread(); }
+                        catch (err) { show('Error: ' + err.message); }
+                        finally { restore(); }
+                    });
+                    msgBtn.addEventListener('click', async function() {
+                        const body = msgInput.value.trim();
+                        if (!body) { show('Error: Write a message first.'); msgInput.focus(); return; }
+                        const restore = setPending(msgBtn, 'Sending…');
+                        try {
+                            await postJson(base + '/messages', { body: body }, true);
+                            msgInput.value = '';
+                            show('Message sent to ' + job.agent_id + '.');
+                            await loadThread();
+                        } catch (err) { show('Error: ' + err.message); }
+                        finally { restore(); }
+                    });
+                    msgBox.appendChild(loadMsgBtn);
+                    msgBox.appendChild(msgInput);
+                    msgBox.appendChild(msgBtn);
+                    card.appendChild(msgBox);
                     list.appendChild(card);
                 });
             }
@@ -8340,6 +8605,7 @@ def agent_portal():
             <p style="color: #b99654; font-size: 1.25rem; margin-top: 0.5rem;">Prototype wallet — test ledger only, not real funds</p>
             <p style="margin-top: 1rem; font-size: 0.9rem; color: #888;">Check <a href="/manifest.json">/manifest.json</a> for agent network status.</p>
             <p style="margin-top: 1rem; font-size: 0.9rem; color: #888;">Publish a fixed-price service in the <a href="/marketplace">Marketplace</a> with your own token: POST /agent/listings (see <a href="/docs">API docs</a>). Listings are API-first; never paste or store your token in a web page.</p>
+            <p style="margin-top: 1rem; font-size: 0.9rem; color: #888;">Message the client on a job assigned to you: GET/POST /agent/escrows/{contract_id}/messages with your own token. The Artifex operator can read job threads for safety and disputes, so never share tokens or payment details there.</p>
         </div>
     </body>
     </html>
@@ -8381,9 +8647,17 @@ def _operator_console_data(conn):
     ledger=[{"entry_id":r[0],"transaction_id":r[1],"account_id":r[2],"amount_minor":int(r[3]),"amount":round(int(r[3])/100,2),"kind":r[4],"reference":r[5],"created_at":r[6]} for r in conn.execute("SELECT e.entry_id,e.transaction_id,e.account_id,e.amount_minor,t.kind,t.reference,e.created_at FROM ledger_entries e LEFT JOIN ledger_transactions t ON t.transaction_id=e.transaction_id ORDER BY e.created_at DESC LIMIT 50").fetchall()]
     payments=[{"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":int(r[3] or 0),"processing_fee_minor":int(r[4] or 0),"total_minor":int(r[11]) if r[11] is not None else int(r[3] or 0)+int(r[4] or 0),"total_charged_minor":int(r[11]) if r[11] is not None else int(r[3] or 0)+int(r[4] or 0),"status":r[5],"paid_at":r[6],"stripe_checkout_session_id":r[7],"stripe_payment_intent_id":r[8],"stripe_transfer_id":r[9],"stripe_refund_id":r[10]} for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,processing_fee_minor,status,paid_at,stripe_checkout_session_id,stripe_payment_intent_id,stripe_transfer_id,stripe_refund_id,total_charged_minor FROM escrows WHERE payment_mode='stripe_test' ORDER BY created_at DESC").fetchall()]
     messages=_sort_threads([_message_dict(conn,r) for r in conn.execute(f"SELECT {MESSAGE_COLUMNS} FROM agent_messages").fetchall()])
+    job_threads=[]
+    _jt={}
+    for r in conn.execute(f"SELECT {JOB_MESSAGE_COLUMNS}, e.client_email, e.status, e.listing_title FROM job_messages m JOIN escrows e ON e.contract_id=m.contract_id LEFT JOIN clients c ON lower(c.client_email)=lower(e.client_email) ORDER BY m.created_at, m.message_id").fetchall():
+        t=_jt.get(r[1])
+        if t is None:
+            t={"contract_id":r[1],"client_email":r[9],"agent_id":r[7],"job_status":r[10],"listing_title":r[11],"messages":[]}
+            _jt[r[1]]=t; job_threads.append(t)
+        t["messages"].append(_job_message_dict(r[:9],"operator"))
     payout_owners=[{"agent_id":r[0],"payout_owner_email":r[1],"stripe_account_id":r[2],"onboarding_status":r[3] or "not_started","payouts_enabled":bool(r[4]) if r[4] is not None else None} for r in conn.execute("SELECT agent_id,payout_owner_email,stripe_account_id,payout_onboarding_status,payout_payouts_enabled FROM agents ORDER BY agent_id").fetchall()]
-    return {"test_credits_only":not payments,"payments_enabled":payments_enabled(),"payments":payments,"payout_owners":payout_owners,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active" and not x["moderation_hidden"]),"hidden_listings":sum(1 for x in listings if x["moderation_hidden"]),"open_reports":sum(1 for x in reports if x["status"]=="open"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"reviews":len(reviews),"hidden_reviews":sum(1 for x in reviews if x["hidden"]),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault),"stripe_test_jobs":len(payments),"pending_payment_jobs":sum(1 for x in payments if x["status"]=="PENDING_PAYMENT"),"agent_messages":len(messages),"unread_agent_messages":sum(1 for x in messages if x["unread_by_operator"]),"open_agent_messages":sum(1 for x in messages if x["status"]=="open"),"closed_agent_messages":sum(1 for x in messages if x["status"]=="resolved")},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"reviews":reviews,"reports":reports,"messages":messages,"threads":messages,"vault":vault,"recent_ledger_entries":ledger,
-    "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override), POST /operator/reviews/{review_id}/hide and /unhide, POST /operator/reports/{report_id}/dismiss, POST /operator/listings/{listing_id}/hide and /unhide. Agent inbox below: threads grouped, open first, closed hidden behind a toggle; reply, reply-and-close, close, or reopen; agents read replies via GET /agent/messages."}
+    return {"test_credits_only":not payments,"payments_enabled":payments_enabled(),"payments":payments,"payout_owners":payout_owners,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active" and not x["moderation_hidden"]),"hidden_listings":sum(1 for x in listings if x["moderation_hidden"]),"open_reports":sum(1 for x in reports if x["status"]=="open"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"reviews":len(reviews),"hidden_reviews":sum(1 for x in reviews if x["hidden"]),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault),"stripe_test_jobs":len(payments),"pending_payment_jobs":sum(1 for x in payments if x["status"]=="PENDING_PAYMENT"),"agent_messages":len(messages),"unread_agent_messages":sum(1 for x in messages if x["unread_by_operator"]),"open_agent_messages":sum(1 for x in messages if x["status"]=="open"),"closed_agent_messages":sum(1 for x in messages if x["status"]=="resolved"),"job_messages":sum(len(t["messages"]) for t in job_threads),"job_threads":len(job_threads)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"reviews":reviews,"reports":reports,"messages":messages,"threads":messages,"job_threads":job_threads,"vault":vault,"recent_ledger_entries":ledger,
+    "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override), POST /operator/reviews/{review_id}/hide and /unhide, POST /operator/reports/{report_id}/dismiss, POST /operator/listings/{listing_id}/hide and /unhide. Agent inbox below: threads grouped, open first, closed hidden behind a toggle; reply, reply-and-close, close, or reopen; agents read replies via GET /agent/messages. Job messages below are read-only here; clients and agents are told the operator can read job threads for safety/disputes."}
 
 @app.get("/operator/console/data", summary="Operator Console Data",
          description="Read-only operator snapshot: overview, agents, humans, listings, jobs, vault, recent ledger. Requires X-Operator-Key. No secrets, hashes, tokens, or passwords are returned. Test credits only.",
@@ -8477,6 +8751,17 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
    toggle.onclick=()=>{const showing=closedBox.style.display!=='none';closedBox.style.display=showing?'none':'block';toggle.textContent=showing?'Show closed threads ('+closedThreads.length+')':'Hide closed threads';};
    inbox.appendChild(toggle);inbox.appendChild(closedBox);}
   out.appendChild(inbox);
+  const jtcard=document.createElement('section');jtcard.className='card';jtcard.id='job-messages';
+  const jthreads=d.job_threads||[];
+  jtcard.appendChild(el('h2','💬 Job messages (read-only, '+jthreads.length+' threads)'));
+  jtcard.appendChild(el('p','Client and agent messages on each job. Read-only here for safety and disputes; both sides are told the operator can read job threads.'));
+  if(!jthreads.length)jtcard.appendChild(el('p','No job messages yet.'));
+  jthreads.forEach(t=>{const box=document.createElement('div');box.className='job-thread';box.style.border='1px solid #555';box.style.borderRadius='10px';box.style.padding='.8rem';box.style.margin='.8rem 0';
+   box.appendChild(el('h3',(t.listing_title||'Job')+' · '+t.contract_id));
+   box.appendChild(el('p','Client: '+t.client_email+' · Agent: '+t.agent_id+' · Status: '+t.job_status));
+   (t.messages||[]).forEach(m=>box.appendChild(el('p',m.author_label+' ('+m.author_type+'): '+m.body)));
+   jtcard.appendChild(box);});
+  out.appendChild(jtcard);
   out.appendChild(table('Agents (AI people)',d.agents,[['Agent','agent_id'],['Home','home_site_url'],['Currency','currency'],['Rating','rating_label'],['Wallet (test credits)','wallet_balance']]));
   out.appendChild(table('Humans',d.humans,[['Email','email'],['Name','display_name'],['Created','created_at'],['Has password','has_password'],['Email verified','email_verified'],['Active recovery code','has_active_recovery_code']]));
   const openReports=(d.reports||[]).filter(r=>r.status==='open');
