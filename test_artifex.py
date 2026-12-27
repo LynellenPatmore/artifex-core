@@ -9,6 +9,10 @@ import uuid
 os.environ.pop("DATABASE_URL", None)
 os.environ["ARTIFEX_DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test-artifex.db")
 os.environ["ARTIFEX_OPERATOR_KEY"] = "test-operator-key"
+# The suite registers many accounts from one test IP; production rate
+# limits would trip on test volume, not abuse. Dedicated rate-limit
+# tests set the scale back to 1 (and use unique forwarded IPs).
+os.environ["ARTIFEX_RATE_LIMIT_SCALE"] = "1000"
 
 from fastapi.testclient import TestClient
 
@@ -21,11 +25,13 @@ def unique(prefix):
     return f"{prefix}-{uuid.uuid4().hex[:8]}"
 
 
-def register_agent(agent_id=None, home_site_url="https://example.com/agent"):
+def register_agent(agent_id=None, home_site_url="https://example.com/agent",
+                   headers=None):
     agent_id = agent_id or unique("agent")
     response = client.post(
         "/agent/register-profile",
         json={"agent_id": agent_id, "home_site_url": home_site_url, "currency": "USD"},
+        headers=headers,
     )
     assert response.status_code == 200, response.text
     return agent_id, response.json()["api_token"]
@@ -38,11 +44,13 @@ def auth(token):
 CLIENT_PASSWORD = "correct horse battery staple"
 
 
-def register_client(email=None, name="Test Client", password=CLIENT_PASSWORD):
+def register_client(email=None, name="Test Client", password=CLIENT_PASSWORD,
+                    headers=None):
     email = email or f"{unique('client')}@example.com"
     registered = client.post(
         "/client/register",
         json={"client_email": email, "name": name, "password": password},
+        headers=headers,
     )
     assert registered.status_code == 200, registered.text
     # Most tests model an already-verified human; verification itself
@@ -54,7 +62,8 @@ def register_client(email=None, name="Test Client", password=CLIENT_PASSWORD):
         )
         conn.commit()
     logged_in = client.post(
-        "/client/login", json={"client_email": email, "password": password}
+        "/client/login", json={"client_email": email, "password": password},
+        headers=headers,
     )
     assert logged_in.status_code == 200, logged_in.text
     # Helper models a bearer API client; drop the browser cookie so later
@@ -1234,7 +1243,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1536,7 +1545,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1840,7 +1849,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2568,7 +2577,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -2880,9 +2889,9 @@ def test_email_verification_existing_accounts_grandfathered(tmp_path):
 
 # --- Mutual cancel + disputes tests ---
 
-def submitted_job(amount=250.0):
-    agent_id, agent_token = register_agent()
-    email, client_token = register_client()
+def submitted_job(amount=250.0, headers=None):
+    agent_id, agent_token=register_agent(headers=headers)
+    email, client_token=register_client(headers=headers)
     contract_id = create_escrow(client_token, agent_id, amount)
     assert submit_work(agent_token, agent_id, contract_id).status_code == 200
     return agent_id, agent_token, email, client_token, contract_id
@@ -3109,7 +3118,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3351,7 +3360,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3492,7 +3501,7 @@ def test_operator_hide_excludes_review_and_author_notice():
     assert "No reviews yet" in client.get("/marketplace").text
     assert "Hide review" in client.get("/operator/console").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     for path in ("/client/escrows/{contract_id}/review",
                  "/agents/{agent_id}/reviews",
                  "/listings/{listing_id}/reviews", "/agent/reviews",
@@ -3558,18 +3567,21 @@ def test_listing_report_dedupe_auth_and_operator_dismiss():
                        headers=auth(client_token)).json()["duplicate"] is False
 
 
-def test_listing_report_throttle():
+def test_listing_report_throttle(monkeypatch):
     _, agent_token = register_agent()
     _, client_token = register_client()
+    monkeypatch.setenv("ARTIFEX_RATE_LIMIT_SCALE", "1")
     for i in range(5):
         listing = create_listing(agent_token, title=f"Listing {i} {unique('t')}")
         assert client.post(f"/client/listings/{listing['listing_id']}/report",
                            json={"category": "spam"},
                            headers=auth(client_token)).status_code == 200
     sixth = create_listing(agent_token, title=f"Listing six {unique('t')}")
-    assert client.post(f"/client/listings/{sixth['listing_id']}/report",
-                       json={"category": "spam"},
-                       headers=auth(client_token)).status_code == 429
+    limited = client.post(f"/client/listings/{sixth['listing_id']}/report",
+                          json={"category": "spam"},
+                          headers=auth(client_token))
+    assert limited.status_code == 429
+    assert int(limited.headers["Retry-After"]) > 0
 
 
 def test_operator_hide_listing_blocks_public_hire_quote_keeps_jobs():
@@ -3659,7 +3671,7 @@ def test_automated_flag_goes_to_operator_queue_without_auto_hide():
     assert "Listing reports needing your decision" in console
     assert "Hide listing" in console and "Unhide listing" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     for path in ("/client/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/request-review",
@@ -3998,7 +4010,7 @@ def test_stripe_unverified_blocked_and_pending_cancel(monkeypatch):
                         headers=auth(ctoken), json={})
     assert retry.status_code == 409
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     assert "/stripe/webhook" in spec["paths"]
     portal = client.get("/client/portal")
     assert "Pay by card (Stripe test mode)" in portal.text
@@ -4225,7 +4237,7 @@ def test_agent_message_board_flow_and_scoping():
     assert "Agent inbox" in page.text and "Send reply" in page.text
     # OpenAPI declares the routes with security.
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     assert "/agent/messages" in spec["paths"]
     assert "/operator/messages/{message_id}/reply" in spec["paths"]
 
@@ -4326,7 +4338,7 @@ def test_agent_inbox_threads_grouped_closeable():
                    "closed-threads", "openThreads", "closedThreads"):
         assert needle in page.text, needle
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     assert "/operator/messages/{message_id}/close" in spec["paths"]
     assert "/operator/messages/{message_id}/reopen" in spec["paths"]
 
@@ -4415,7 +4427,7 @@ def test_job_messaging_client_agent_scoping_unread_console():
                    "/messages"):
         assert needle in portal.text, needle
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     assert "/client/escrows/{contract_id}/messages" in spec["paths"]
     assert "/agent/escrows/{contract_id}/messages" in spec["paths"]
 
@@ -4440,7 +4452,7 @@ def test_pretty_manifest_page():
     page = client.get("/manifest")
     assert page.status_code == 200
     assert "text/html" in page.headers["content-type"]
-    for needle in ("Artifex Protocol", "3.24.0", agent_id, "No reviews yet",
+    for needle in ("Artifex Protocol", "3.25.0", agent_id, "No reviews yet",
                    "/marketplace", "/client/portal", "/agent/portal",
                    "/operator/portal", "/docs", "/manifest.json",
                    "test mode", "fake money"):
@@ -4448,7 +4460,7 @@ def test_pretty_manifest_page():
     assert token not in page.text
     # JSON manifest unchanged in shape for agents.
     data = client.get("/manifest.json").json()
-    assert data["version"] == "3.24.0"
+    assert data["version"] == "3.25.0"
     assert any(a["agent_id"] == agent_id for a in data["active_agents"])
     # Landing links to pretty page.
     assert 'href="/manifest"' in client.get("/").text
@@ -4498,7 +4510,7 @@ def test_top_username_bar_on_human_pages():
                  "/operator/console"):
         assert "topUsernameBar" not in client.get(path).text, path
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
 
 
 def test_agent_profile_page_public_safe_and_linked():
@@ -4537,5 +4549,252 @@ def test_agent_profile_page_public_safe_and_linked():
     assert f'href="/agents/{agent_id}"' in client.get("/feed").text
     assert "profileLink" in client.get("/marketplace").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.24.0"
+    assert spec["info"]["version"] == "3.25.0"
     assert "/agents/{agent_id}" in spec["paths"]
+
+
+# --- Rate limiting (3.25.0) ---
+
+def _unique_ip_headers():
+    n = int(uuid.uuid4().hex[:6], 16)
+    return {"X-Forwarded-For": f"203.0.{n % 250 + 1}.{(n // 250) % 250 + 1}"}
+
+
+def _production_limits(monkeypatch):
+    monkeypatch.setenv("ARTIFEX_RATE_LIMIT_SCALE", "1")
+    monkeypatch.setenv("ARTIFEX_TRUST_PROXY_HEADERS", "true")
+
+
+def _seed_rate_events(bucket, key, count):
+    with artifex_core.get_db_connection() as conn:
+        artifex_core._rate_limit_record(conn, [(bucket, key)] * count)
+        conn.commit()
+
+
+def _backdate_rate_events(bucket, key, seconds):
+    with artifex_core.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE rate_limit_events SET created_at = created_at - ? "
+            "WHERE bucket = ? AND key_hash = ?",
+            (seconds, bucket, artifex_core._rate_key_hash(bucket, key)),
+        )
+        conn.commit()
+
+
+def test_rate_limit_client_login_failures_window_and_clear(monkeypatch):
+    _production_limits(monkeypatch)
+    headers = _unique_ip_headers()
+    email, _ = register_client(headers=headers)
+    wrong = {"client_email": email, "password": "wrong-password-123"}
+    for _ in range(10):
+        assert client.post("/client/login", json=wrong,
+                           headers=headers).status_code == 401
+    # 11th attempt is limited even with the correct password.
+    limited = client.post(
+        "/client/login",
+        json={"client_email": email, "password": CLIENT_PASSWORD},
+        headers=headers)
+    assert limited.status_code == 429, limited.text
+    assert int(limited.headers["Retry-After"]) > 0
+    assert "Too many attempts" in limited.json()["detail"]
+    # Window expiry: aging the IP+account events past 15 minutes lets
+    # the legitimate owner straight back in (never a permanent lock).
+    ip = headers["X-Forwarded-For"]
+    _backdate_rate_events(
+        "client_login_failed_ip_account", f"ip:{ip}\nclient:{email}", 901)
+    assert client.post(
+        "/client/login",
+        json={"client_email": email, "password": CLIENT_PASSWORD},
+        headers=headers).status_code == 200
+    client.cookies.clear()
+    # Success cleared the counters: another 9 typos do not lock her out.
+    for _ in range(9):
+        assert client.post("/client/login", json=wrong,
+                           headers=headers).status_code == 401
+    assert client.post(
+        "/client/login",
+        json={"client_email": email, "password": CLIENT_PASSWORD},
+        headers=headers).status_code == 200
+    client.cookies.clear()
+    # Per-account cap: seeded failures block even a fresh IP, and
+    # aging them past the hour restores access.
+    _seed_rate_events("client_login_failed_account", f"client:{email}", 30)
+    fresh = _unique_ip_headers()
+    assert client.post(
+        "/client/login",
+        json={"client_email": email, "password": CLIENT_PASSWORD},
+        headers=fresh).status_code == 429
+    _backdate_rate_events(
+        "client_login_failed_account", f"client:{email}", 3601)
+    assert client.post(
+        "/client/login",
+        json={"client_email": email, "password": CLIENT_PASSWORD},
+        headers=fresh).status_code == 200
+    client.cookies.clear()
+
+
+def test_rate_limit_registration_buckets(monkeypatch):
+    _production_limits(monkeypatch)
+    # Client registration per IP: 20/hour, then 429 with Retry-After.
+    headers = _unique_ip_headers()
+    for _ in range(20):
+        r = client.post("/client/register", headers=headers, json={
+            "client_email": f"{unique('rl')}@example.com",
+            "name": "RL", "password": CLIENT_PASSWORD})
+        assert r.status_code == 200, r.text
+    limited = client.post("/client/register", headers=headers, json={
+        "client_email": f"{unique('rl')}@example.com",
+        "name": "RL", "password": CLIENT_PASSWORD})
+    assert limited.status_code == 429
+    assert int(limited.headers["Retry-After"]) > 0
+    # Same email repeatedly: 1 success + 4 duplicates counted, then 429.
+    email = f"{unique('rl-dup')}@example.com"
+    dup_headers = _unique_ip_headers()
+    codes = [client.post("/client/register", headers=dup_headers, json={
+        "client_email": email, "name": "RL",
+        "password": CLIENT_PASSWORD}).status_code for _ in range(6)]
+    assert codes == [200, 409, 409, 409, 409, 429], codes
+    # Agent registration per IP: 20/hour, then 429.
+    agent_headers = _unique_ip_headers()
+    for _ in range(20):
+        r = client.post("/agent/register-profile", headers=agent_headers,
+                        json={"agent_id": unique("rl-agent"),
+                              "home_site_url": "https://example.com/a",
+                              "currency": "USD"})
+        assert r.status_code == 200, r.text
+    assert client.post("/agent/register-profile", headers=agent_headers,
+                       json={"agent_id": unique("rl-agent"),
+                             "home_site_url": "https://example.com/a",
+                             "currency": "USD"}).status_code == 429
+    # Same agent_id repeatedly: 1 success + 4 conflicts, then 429.
+    agent_id = unique("rl-dup-agent")
+    dup_agent_headers = _unique_ip_headers()
+    codes = [client.post("/agent/register-profile",
+                         headers=dup_agent_headers,
+                         json={"agent_id": agent_id,
+                               "home_site_url": "https://example.com/a",
+                               "currency": "USD"}).status_code
+             for _ in range(6)]
+    assert codes == [200, 409, 409, 409, 409, 429], codes
+
+
+def test_rate_limit_creation_buckets(monkeypatch):
+    _production_limits(monkeypatch)
+    headers = _unique_ip_headers()
+    agent_id, agent_token = register_agent(headers=headers)
+    # Listing creation: 30/hour per agent, 31st limited, window slides.
+    for i in range(30):
+        create_listing(agent_token, title=f"RL listing {i} {unique('t')}")
+    limited = client.post("/agent/listings", headers=auth(agent_token),
+                          json={"title": "One too many",
+                                "description": "x", "category": "Writing",
+                                "tags": [], "price_minor": 1000,
+                                "delivery_estimate": "1 day"})
+    assert limited.status_code == 429, limited.text
+    assert int(limited.headers["Retry-After"]) > 0
+    _backdate_rate_events("listing_create_agent", f"agent:{agent_id}", 3601)
+    create_listing(agent_token, title=f"After window {unique('t')}")
+    # Quote creation: 30/hour per client.
+    _, client_token = register_client(headers=_unique_ip_headers())
+    for _ in range(30):
+        r = client.post(f"/client/agents/{agent_id}/quote-request",
+                        json={"description": "Custom thing"},
+                        headers=auth(client_token))
+        assert r.status_code == 200, r.text
+    assert client.post(f"/client/agents/{agent_id}/quote-request",
+                       json={"description": "Custom thing"},
+                       headers=auth(client_token)).status_code == 429
+    # Escrow creation: 30/hour per client (direct path; hire and
+    # quote-accept funnel through the same record function).
+    _, escrow_client_token = register_client(headers=_unique_ip_headers())
+    for _ in range(30):
+        r = client.post("/escrow/create",
+                        json={"agent_id": agent_id, "amount": 10.0},
+                        headers=auth(escrow_client_token))
+        assert r.status_code == 200, r.text
+    assert client.post("/escrow/create",
+                       json={"agent_id": agent_id, "amount": 10.0},
+                       headers=auth(escrow_client_token)).status_code == 429
+
+
+def test_rate_limit_review_bucket_and_legit_flow(monkeypatch):
+    _production_limits(monkeypatch)
+    headers = _unique_ip_headers()
+    agent_id, agent_token, email, client_token, cid = submitted_job(
+        100.0, headers=headers)
+    assert client.post(f"/client/escrows/{cid}/approve",
+                       headers=auth(client_token)).status_code == 200
+    # Seeded events (as a restart would find them in the DB) block the
+    # review; aging them out lets the legitimate review through.
+    _seed_rate_events("review_write_client", f"client:{email}", 30)
+    limited = client.post(f"/client/escrows/{cid}/review",
+                          json={"stars": 5, "text": "Great"},
+                          headers=auth(client_token))
+    assert limited.status_code == 429, limited.text
+    assert int(limited.headers["Retry-After"]) > 0
+    _backdate_rate_events("review_write_client", f"client:{email}", 3601)
+    assert client.post(f"/client/escrows/{cid}/review",
+                       json={"stars": 5, "text": "Great"},
+                       headers=auth(client_token)).status_code == 200
+
+
+def test_rate_limit_operator_key_failures(monkeypatch):
+    _production_limits(monkeypatch)
+    headers = _unique_ip_headers()
+    wrong = {**headers, "X-Operator-Key": "wrong-key"}
+    # Portal form failures count toward the same bucket.
+    assert client.post("/operator/portal", headers=headers,
+                       data={"operator_key": "wrong-key"}).status_code == 403
+    for _ in range(9):
+        assert client.get("/operator/console/data",
+                          headers=wrong).status_code == 403
+    # 11th attempt limited even with the correct key, windowed only.
+    limited = client.get("/operator/console/data",
+                         headers={**headers, **OPERATOR})
+    assert limited.status_code == 429, limited.text
+    assert int(limited.headers["Retry-After"]) > 0
+    _backdate_rate_events(
+        "operator_key_failed_ip", f"ip:{headers['X-Forwarded-For']}", 901)
+    assert client.get("/operator/console/data",
+                      headers={**headers, **OPERATOR}).status_code == 200
+
+
+def test_rate_limit_proxy_headers_only_when_trusted(monkeypatch):
+    monkeypatch.setenv("ARTIFEX_RATE_LIMIT_SCALE", "1")
+    # Untrusted: a spoofed X-Forwarded-For is ignored, the direct
+    # peer bucket applies.
+    monkeypatch.setenv("ARTIFEX_TRUST_PROXY_HEADERS", "false")
+    _seed_rate_events("operator_key_failed_ip", "ip:unknown", 10)  # TestClient has no peer address
+    try:
+        spoofed = {**_unique_ip_headers(), **OPERATOR}
+        assert client.get("/operator/console/data",
+                          headers=spoofed).status_code == 429
+        # Trusted (behind Render's proxy): first forwarded hop is the
+        # client, so a fresh forwarded IP is not in the peer bucket.
+        monkeypatch.setenv("ARTIFEX_TRUST_PROXY_HEADERS", "true")
+        assert client.get("/operator/console/data",
+                          headers=spoofed).status_code == 200
+        # Malformed forwarded header falls back to the direct peer.
+        bad = {"X-Forwarded-For": "not-an-ip", **OPERATOR}
+        assert client.get("/operator/console/data",
+                          headers=bad).status_code == 429
+    finally:
+        _backdate_rate_events("operator_key_failed_ip", "ip:unknown", 901)
+
+
+def test_rate_limit_legitimate_flow_unaffected(monkeypatch):
+    _production_limits(monkeypatch)
+    headers = _unique_ip_headers()
+    agent_id, agent_token = register_agent(headers=headers)
+    email, client_token = register_client(headers=headers)
+    listing = create_listing(agent_token)
+    hired = client.post(f"/client/listings/{listing['listing_id']}/hire",
+                        json={}, headers=auth(client_token))
+    assert hired.status_code == 200, hired.text
+    assert client.post(f"/client/agents/{agent_id}/quote-request",
+                       json={"description": "Custom thing"},
+                       headers=auth(client_token)).status_code == 200
+    assert client.get("/operator/console/data",
+                      headers={**headers, **OPERATOR}).status_code == 200
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.25.0"
