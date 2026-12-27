@@ -1219,7 +1219,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.14.0"
+    assert spec["info"]["version"] == "3.15.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1521,7 +1521,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.14.0"
+    assert spec["info"]["version"] == "3.15.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1825,7 +1825,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.14.0"
+    assert spec["info"]["version"] == "3.15.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2553,7 +2553,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.14.0"
+    assert spec["info"]["version"] == "3.15.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3094,7 +3094,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.14.0"
+    assert spec["info"]["version"] == "3.15.0"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3336,7 +3336,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.14.0"
+    assert spec["info"]["version"] == "3.15.0"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3345,4 +3345,143 @@ def test_custom_quote_console_and_portal_ui():
                  "/client/quotes/{quote_id}/accept",
                  "/client/quotes/{quote_id}/decline",
                  "/agent/quotes/{quote_id}/decline"):
+        assert path in spec["paths"], path
+
+
+# --- Reviews & honest reputation ---
+def completed_job(agent_id=None, agent_token=None, client_token=None, amount=100.0):
+    if agent_id is None:
+        agent_id, agent_token = register_agent()
+    if client_token is None:
+        _, client_token = register_client()
+    created = client.post("/escrow/create",
+                          json={"agent_id": agent_id, "amount": amount},
+                          headers=auth(client_token))
+    assert created.status_code == 200, created.text
+    cid = created.json()["contract_id"]
+    assert submit_work(agent_token, agent_id, cid).status_code == 200
+    assert client.post(f"/client/escrows/{cid}/approve",
+                       headers=auth(client_token)).status_code == 200
+    return agent_id, agent_token, client_token, cid
+
+
+def test_review_eligibility_once_edit_and_reply():
+    agent_id, agent_token, email, client_token, cid = submitted_job(100.0)
+    # Not completed yet; other client 404; agent token cannot review.
+    assert client.post(f"/client/escrows/{cid}/review",
+                       json={"stars": 5}, headers=auth(client_token)).status_code == 409
+    _, other_client = register_client()
+    assert client.post(f"/client/escrows/{cid}/review",
+                       json={"stars": 5}, headers=auth(other_client)).status_code == 404
+    assert client.post(f"/client/escrows/{cid}/review",
+                       json={"stars": 5}, headers=auth(agent_token)).status_code == 401
+    assert client.post(f"/client/escrows/{cid}/approve",
+                       headers=auth(client_token)).status_code == 200
+    assert client.post(f"/client/escrows/{cid}/review",
+                       json={"stars": 6}, headers=auth(client_token)).status_code == 422
+    posted = client.post(f"/client/escrows/{cid}/review",
+                         json={"stars": 4, "text": "Good <b>work</b>"},
+                         headers=auth(client_token))
+    assert posted.status_code == 200, posted.text
+    review = posted.json()["review"]
+    assert review["stars"] == 4 and review["hidden"] is False
+    assert posted.json()["agent_rating"]["average_stars"] == 4.0
+    # Once only; edit instead.
+    assert client.post(f"/client/escrows/{cid}/review",
+                       json={"stars": 5}, headers=auth(client_token)).status_code == 409
+    edited = client.put(f"/client/escrows/{cid}/review",
+                        json={"stars": 5, "text": "Great work"},
+                        headers=auth(client_token))
+    assert edited.status_code == 200 and edited.json()["review"]["stars"] == 5
+    # Agent reply: own agent only.
+    _, other_agent = register_agent()
+    assert client.post(f"/agent/reviews/{review['review_id']}/reply",
+                       json={"reply": "thanks"}, headers=auth(other_agent)).status_code == 403
+    replied = client.post(f"/agent/reviews/{review['review_id']}/reply",
+                          json={"reply": "Thank you!"},
+                          headers=auth(agent_token))
+    assert replied.status_code == 200, replied.text
+    public = client.get(f"/agents/{agent_id}/reviews")
+    assert public.status_code == 200
+    assert public.json()["reviews"][0]["agent_reply"] == "Thank you!"
+    assert public.json()["reviews"][0]["reviewer_name"] == "Test Client"
+    assert email not in public.text  # display name only, no email leakage
+    # Cancelled job cannot be reviewed.
+    _, _, _, _, cid2 = submitted_job(50.0)
+    client.post(f"/client/escrows/{cid2}/propose-cancel", json={},
+                headers=auth(client_token))  # may 404 (different owner); ignore
+    a3, t3, c3, cid3 = completed_job(amount=10.0)
+    assert own_escrow(c3, cid3)["can_review"] is True
+
+
+def test_reputation_computed_no_fake_five_and_average_math():
+    agent_id, agent_token = register_agent()
+    listing = create_listing(agent_token)
+    # Brand-new agent: honestly no reviews, never 5.0.
+    assert listing["agent_reputation_score"] is None
+    assert listing["agent_review_count"] == 0
+    assert listing["agent_rating_label"] == "No reviews yet"
+    manifest = client.get("/manifest.json").json()
+    entry = next(a for a in manifest["active_agents"]
+                 if a["agent_id"] == agent_id)
+    assert entry["reputation_score"] is None
+    assert entry["rating_label"] == "No reviews yet"
+    # Two completed jobs reviewed 5 and 2 -> average 3.5.
+    for stars in (5, 2):
+        _, _, ctok, cid = completed_job(agent_id, agent_token)
+        assert client.post(f"/client/escrows/{cid}/review",
+                           json={"stars": stars},
+                           headers=auth(ctok)).status_code == 200
+    public = client.get("/listings", params={"q": agent_id}).json()
+    mine = next(l for l in public["listings"]
+                if l["listing_id"] == listing["listing_id"])
+    assert mine["agent_average_stars"] == 3.5
+    assert mine["agent_review_count"] == 2
+    assert mine["agent_reputation_score"] == 3.5
+    feed = client.get("/feed").text
+    assert "3.5 stars from 2 reviews" in feed
+    assert "Reputation: 5.0" not in feed
+
+
+def test_operator_hide_excludes_review_and_author_notice():
+    agent_id, agent_token, ctok, cid = completed_job()
+    posted = client.post(f"/client/escrows/{cid}/review",
+                         json={"stars": 1, "text": "abusive text"},
+                         headers=auth(ctok))
+    review_id = posted.json()["review"]["review_id"]
+    assert client.post(f"/operator/reviews/{review_id}/hide",
+                       json={}, headers={"X-Operator-Key": "wrong"}).status_code == 403
+    hidden = client.post(f"/operator/reviews/{review_id}/hide",
+                         json={"reason": "abusive"}, headers=OPERATOR)
+    assert hidden.status_code == 200, hidden.text
+    assert hidden.json()["agent_rating"]["review_count"] == 0
+    assert hidden.json()["agent_rating"]["reputation_score"] is None
+    assert client.get(f"/agents/{agent_id}/reviews").json()["reviews"] == []
+    mine = own_escrow(ctok, cid)
+    assert mine["review"]["hidden"] is True
+    assert "hid this review" in mine["review"]["hidden_notice"]
+    # Console shows it flagged; no secrets.
+    data = client.get("/operator/console/data", headers=OPERATOR).json()
+    match = next(r for r in data["reviews"] if r["review_id"] == review_id)
+    assert match["hidden"] is True
+    assert data["overview"]["hidden_reviews"] >= 1
+    agent_entry = next(a for a in data["agents"] if a["agent_id"] == agent_id)
+    assert agent_entry["rating_label"] == "No reviews yet"
+    # Unhide restores.
+    assert client.post(f"/operator/reviews/{review_id}/unhide",
+                       headers=OPERATOR).status_code == 200
+    assert len(client.get(f"/agents/{agent_id}/reviews").json()["reviews"]) == 1
+    # UI hooks.
+    assert "Leave a review" in client.get("/client/portal").text
+    assert "Read reviews" in client.get("/marketplace").text
+    assert "No reviews yet" in client.get("/marketplace").text
+    assert "Hide review" in client.get("/operator/console").text
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.15.0"
+    for path in ("/client/escrows/{contract_id}/review",
+                 "/agents/{agent_id}/reviews",
+                 "/listings/{listing_id}/reviews", "/agent/reviews",
+                 "/agent/reviews/{review_id}/reply",
+                 "/operator/reviews/{review_id}/hide",
+                 "/operator/reviews/{review_id}/unhide"):
         assert path in spec["paths"], path

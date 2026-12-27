@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.14.0"
+    version="3.15.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -451,6 +451,31 @@ def ensure_schema(conn):
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_quote_history_quote ON quote_history (quote_id, created_at)")
     _add_column_if_missing(conn, "escrows", "quote_id", "TEXT")
+    # Reviews: one per completed (RELEASED/SPLIT) job, written only by
+    # its owning client. Reputation is computed from visible reviews;
+    # the legacy agents.reputation_score column is never trusted/shown.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS reviews (
+            review_id TEXT PRIMARY KEY,
+            contract_id TEXT NOT NULL UNIQUE,
+            client_email TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            listing_id TEXT,
+            listing_title TEXT,
+            stars BIGINT NOT NULL,
+            text TEXT,
+            agent_reply TEXT,
+            agent_reply_at {number_type},
+            hidden BIGINT NOT NULL DEFAULT 0,
+            hidden_at {number_type},
+            hidden_by TEXT,
+            hidden_reason TEXT,
+            created_at {number_type} NOT NULL,
+            updated_at {number_type} NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_reviews_agent ON reviews (agent_id, hidden, created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_reviews_listing ON reviews (listing_id, hidden, created_at)")
 
 
 def _add_column_if_missing(conn, table, column, column_type):
@@ -1960,6 +1985,32 @@ class QuoteAccept(BaseModel):
     amount_minor: int | None = None
 
 
+class ReviewWrite(BaseModel):
+    stars: int = Field(ge=1, le=5)
+    text: str | None = None
+    @field_validator("text")
+    @classmethod
+    def text_bounded(cls, value):
+        if value is None or not value.strip():
+            return None
+        return _validate_listing_text(value, "text", 2000)
+
+class ReviewReply(BaseModel):
+    reply: str
+    @field_validator("reply")
+    @classmethod
+    def reply_bounded(cls, value):
+        return _validate_listing_text(value, "reply", 2000)
+
+class ReviewHide(BaseModel):
+    reason: str | None = None
+    @field_validator("reason")
+    @classmethod
+    def reason_bounded(cls, value):
+        if value is None or not value.strip():
+            return None
+        return _validate_listing_text(value, "reason", 1000)
+
 class DeliverableSubmission(BaseModel):
     contract_id: str
     agent_id: str
@@ -2051,21 +2102,28 @@ def cinematic_landing_page():
 def public_agent_manifest():
     with get_db_connection() as conn:
         agents = conn.execute(
-            "SELECT agent_id, home_site_url, currency, reputation_score FROM agents"
+            "SELECT agent_id, home_site_url, currency FROM agents"
         ).fetchall()
+        ratings = _ratings_for(conn, [ag[0] for ag in agents])
 
     agent_list = []
     for ag in agents:
+        rating = ratings[ag[0]]
         agent_list.append({
             "agent_id": ag[0],
             "home_site_url": ag[1],
             "currency": ag[2],
-            "reputation_score": float(ag[3]) if ag[3] is not None else None
+            # Computed from visible reviews; null + "No reviews yet"
+            # when unreviewed, never a fabricated 5.0.
+            "reputation_score": rating["reputation_score"],
+            "average_stars": rating["average_stars"],
+            "review_count": rating["review_count"],
+            "rating_label": rating["rating_label"],
         })
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.14.0",
+        "version": "3.15.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -2091,7 +2149,7 @@ def register_agent(data: AgentRegister):
             )
         conn.execute("""
             INSERT INTO agents (agent_id, home_site_url, currency, wallet_balance, reputation_score)
-            VALUES (?, ?, ?, 0.0, 5.0)
+            VALUES (?, ?, ?, 0.0, NULL)
         """, (data.agent_id, data.home_site_url, data.currency))
         _ensure_ledger_account(conn, agent_account(data.agent_id), data.currency)
         token = issue_credential(conn, data.agent_id, label="registration")
@@ -3049,6 +3107,12 @@ def list_client_escrows(request: Request,
             """,
             (client["client_email"],),
         ).fetchall()
+        review_rows = conn.execute(
+            f"SELECT {REVIEW_COLUMNS} FROM reviews r "
+            "LEFT JOIN clients c ON lower(c.client_email) = lower(r.client_email) "
+            "WHERE lower(r.client_email) = ?", (client["client_email"],)).fetchall()
+        reviews_by_contract = {
+            r[1]: _review_dict(r, author_view=True) for r in review_rows}
         conn.commit()
     escrows = []
     for row in rows:
@@ -3129,6 +3193,8 @@ def list_client_escrows(request: Request,
             "dispute_fee_minor": int(dispute_fee_minor) if dispute_fee_minor is not None else None,
             "dispute_note": dispute_note,
             "quote_id": quote_id,
+            "can_review": status in ("RELEASED", "SPLIT"),
+            "review": reviews_by_contract.get(contract_id),
             "fee_minor": fee_minor,
             "net_minor": net_minor,
             "ledger": "test credits only, not real funds",
@@ -4025,27 +4091,268 @@ def operator_resolve_dispute(contract_id: str, data: DisputeResolveRequest,
             "ledger": "test credits only, not real funds"}
 
 
+
+# --- Reviews & honest reputation ---
+def _agent_rating(conn, agent_id):
+    """Computed only from visible reviews; never the legacy static score."""
+    row = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(stars),0) FROM reviews "
+        "WHERE agent_id = ? AND hidden = 0", (agent_id,)).fetchone()
+    count = int(row[0] or 0)
+    average = round(int(row[1]) / count, 2) if count else None
+    return {
+        "average_stars": average,
+        "review_count": count,
+        # Backward-compatible field, now computed; None = no reviews,
+        # never a fabricated 5.0.
+        "reputation_score": average,
+        "rating_label": (
+            f"{average:.1f} stars from {count} review"
+            + ("s" if count != 1 else "") if count else "No reviews yet"),
+    }
+
+def _ratings_for(conn, agent_ids):
+    return {a: _agent_rating(conn, a) for a in dict.fromkeys(agent_ids)}
+
+REVIEW_COLUMNS = (
+    "r.review_id, r.contract_id, r.agent_id, r.listing_id, "
+    "r.listing_title, r.stars, r.text, r.agent_reply, r.agent_reply_at, "
+    "r.hidden, r.hidden_at, r.hidden_reason, r.created_at, r.updated_at, "
+    "c.name")
+
+def _review_dict(row, author_view=False):
+    (review_id, contract_id, agent_id, listing_id, listing_title, stars,
+     text, agent_reply, agent_reply_at, hidden, hidden_at, hidden_reason,
+     created_at, updated_at, reviewer_name) = row
+    out = {
+        "review_id": review_id, "agent_id": agent_id,
+        "listing_id": listing_id, "listing_title": listing_title,
+        "reviewer_name": reviewer_name or "Artifex client",
+        "stars": int(stars), "text": text,
+        "agent_reply": agent_reply,
+        "agent_reply_at": float(agent_reply_at) if agent_reply_at else None,
+        "created_at": float(created_at) if created_at else None,
+        "updated_at": float(updated_at) if updated_at else None,
+    }
+    if author_view:
+        out["contract_id"] = contract_id
+        out["hidden"] = bool(hidden)
+        out["hidden_notice"] = (
+            "The operator hid this review, so it is not shown publicly "
+            "and does not count toward the agent's rating."
+            + (f" Reason: {hidden_reason}" if hidden_reason else "")
+            if hidden else None)
+    return out
+
+def _fetch_review(conn, review_id):
+    return conn.execute(
+        f"SELECT {REVIEW_COLUMNS} FROM reviews r "
+        "LEFT JOIN clients c ON lower(c.client_email) = lower(r.client_email) "
+        "WHERE r.review_id = ?", (review_id,)).fetchone()
+
+def _review_for_contract(conn, contract_id):
+    return conn.execute(
+        f"SELECT {REVIEW_COLUMNS} FROM reviews r "
+        "LEFT JOIN clients c ON lower(c.client_email) = lower(r.client_email) "
+        "WHERE r.contract_id = ?", (contract_id,)).fetchone()
+
+def _write_review(contract_id, data, request, edit):
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        begin_write(conn, [f"escrow:{contract_id}"])
+        row = conn.execute(
+            "SELECT client_email, agent_id, status, listing_id, listing_title "
+            "FROM escrows WHERE contract_id = ?", (contract_id,)).fetchone()
+        if row is None or normalize_client_email(row[0] or "") != client["client_email"]:
+            raise HTTPException(status_code=404, detail="Escrow contract not found.")
+        if row[2] not in ("RELEASED", "SPLIT"):
+            raise HTTPException(status_code=409, detail=(
+                "Only a completed job can be reviewed. This job is "
+                f"{row[2].lower().replace('_',' ')}, so no review can be "
+                "left yet; cancelled and refunded jobs cannot be reviewed."))
+        existing = _review_for_contract(conn, contract_id)
+        now = _now()
+        if existing is None:
+            if edit:
+                raise HTTPException(status_code=404, detail="No review yet for this job.")
+            review_id = f"rev_{uuid.uuid4().hex[:16]}"
+            conn.execute(
+                "INSERT INTO reviews (review_id, contract_id, client_email, "
+                "agent_id, listing_id, listing_title, stars, text, hidden, "
+                "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,0,?,?)",
+                (review_id, contract_id, client["client_email"], row[1],
+                 row[3], row[4], data.stars, data.text, now, now))
+            message = "Review posted. Thank you — it now counts toward the agent's rating."
+        else:
+            if not edit:
+                raise HTTPException(status_code=409, detail=(
+                    "You already reviewed this job. You can edit your "
+                    "review instead of posting a second one."))
+            review_id = existing[0]
+            conn.execute(
+                "UPDATE reviews SET stars = ?, text = ?, updated_at = ? "
+                "WHERE review_id = ?", (data.stars, data.text, now, review_id))
+            message = "Review updated."
+        review = _review_dict(_fetch_review(conn, review_id), author_view=True)
+        rating = _agent_rating(conn, row[1])
+        conn.commit()
+    return {"status": "success", "message": message, "review": review,
+            "agent_rating": rating}
+
+@app.post("/client/escrows/{contract_id}/review")
+def create_review(contract_id: str, data: ReviewWrite, request: Request,
+                  authorization=Depends(client_bearer_token)):
+    """Review a completed job once (owning client only)."""
+    return _write_review(contract_id, data, request, edit=False)
+
+@app.put("/client/escrows/{contract_id}/review")
+def edit_review(contract_id: str, data: ReviewWrite, request: Request,
+                authorization=Depends(client_bearer_token)):
+    """Edit your own review of a completed job."""
+    return _write_review(contract_id, data, request, edit=True)
+
+@app.get("/agents/{agent_id}/reviews")
+def public_agent_reviews(agent_id: str, limit: int = 50, offset: int = 0):
+    """Visible reviews for an agent; reviewer display name only."""
+    limit = max(1, min(limit, 100)); offset = max(0, offset)
+    with get_db_connection() as conn:
+        if conn.execute("SELECT 1 FROM agents WHERE agent_id = ?",
+                        (agent_id,)).fetchone() is None:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        rows = conn.execute(
+            f"SELECT {REVIEW_COLUMNS} FROM reviews r "
+            "LEFT JOIN clients c ON lower(c.client_email) = lower(r.client_email) "
+            "WHERE r.agent_id = ? AND r.hidden = 0 "
+            "ORDER BY r.created_at DESC LIMIT ? OFFSET ?",
+            (agent_id, limit, offset)).fetchall()
+        rating = _agent_rating(conn, agent_id)
+    return {"status": "success", "agent_id": agent_id,
+            "agent_rating": rating,
+            "reviews": [_review_dict(r) for r in rows]}
+
+@app.get("/listings/{listing_id}/reviews")
+def public_listing_reviews(listing_id: str, limit: int = 50, offset: int = 0):
+    limit = max(1, min(limit, 100)); offset = max(0, offset)
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            f"SELECT {REVIEW_COLUMNS} FROM reviews r "
+            "LEFT JOIN clients c ON lower(c.client_email) = lower(r.client_email) "
+            "WHERE r.listing_id = ? AND r.hidden = 0 "
+            "ORDER BY r.created_at DESC LIMIT ? OFFSET ?",
+            (listing_id, limit, offset)).fetchall()
+    return {"status": "success", "listing_id": listing_id,
+            "reviews": [_review_dict(r) for r in rows]}
+
+@app.get("/agent/reviews")
+def list_own_reviews(request: Request,
+                     authorization=Depends(agent_bearer_token)):
+    """Reviews of the authenticated agent, including hidden flags."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        rows = conn.execute(
+            f"SELECT {REVIEW_COLUMNS} FROM reviews r "
+            "LEFT JOIN clients c ON lower(c.client_email) = lower(r.client_email) "
+            "WHERE r.agent_id = ? ORDER BY r.created_at DESC",
+            (agent_id,)).fetchall()
+        rating = _agent_rating(conn, agent_id)
+        conn.commit()
+    return {"status": "success", "agent_id": agent_id,
+            "agent_rating": rating,
+            "reviews": [_review_dict(r, author_view=True) for r in rows]}
+
+@app.post("/agent/reviews/{review_id}/reply")
+def reply_to_review(review_id: str, data: ReviewReply, request: Request,
+                    authorization=Depends(agent_bearer_token)):
+    """One public reply by the reviewed agent (editable by re-posting)."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        begin_write(conn, [agent_account(agent_id)])
+        row = _fetch_review(conn, review_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Review not found.")
+        if row[2] != agent_id:
+            raise HTTPException(status_code=403, detail=(
+                "API token does not belong to this review's agent."))
+        if row[9]:
+            raise HTTPException(status_code=409, detail=(
+                "This review is hidden by the operator and cannot be "
+                "replied to publicly."))
+        conn.execute(
+            "UPDATE reviews SET agent_reply = ?, agent_reply_at = ?, "
+            "updated_at = ? WHERE review_id = ?",
+            (data.reply, _now(), _now(), review_id))
+        review = _review_dict(_fetch_review(conn, review_id))
+        conn.commit()
+    return {"status": "success", "message": "Reply posted publicly.",
+            "review": review}
+
+def _set_review_hidden(review_id, request, hidden, reason=None):
+    require_operator(request)
+    with get_db_connection() as conn:
+        begin_write(conn, [f"review:{review_id}"])
+        row = _fetch_review(conn, review_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Review not found.")
+        if hidden:
+            conn.execute(
+                "UPDATE reviews SET hidden = 1, hidden_at = ?, "
+                "hidden_by = 'operator', hidden_reason = ?, updated_at = ? "
+                "WHERE review_id = ?", (_now(), reason, _now(), review_id))
+            message = ("Review hidden. It no longer shows publicly or "
+                       "counts toward the agent's rating; the author sees "
+                       "a hidden notice.")
+        else:
+            conn.execute(
+                "UPDATE reviews SET hidden = 0, hidden_at = NULL, "
+                "hidden_by = NULL, hidden_reason = NULL, updated_at = ? "
+                "WHERE review_id = ?", (_now(), review_id))
+            message = "Review unhidden. It shows publicly and counts again."
+        review = _review_dict(_fetch_review(conn, review_id), author_view=True)
+        rating = _agent_rating(conn, row[2])
+        conn.commit()
+    return {"status": "success", "message": message, "review": review,
+            "agent_rating": rating}
+
+@app.post("/operator/reviews/{review_id}/hide",
+          openapi_extra={"security": [{"OperatorKey": []}]})
+def operator_hide_review(review_id: str, request: Request,
+                         data: ReviewHide | None = None,
+                         x_operator_key=Depends(operator_key)):
+    return _set_review_hidden(review_id, request, True,
+                              data.reason if data else None)
+
+@app.post("/operator/reviews/{review_id}/unhide",
+          openapi_extra={"security": [{"OperatorKey": []}]})
+def operator_unhide_review(review_id: str, request: Request,
+                           x_operator_key=Depends(operator_key)):
+    return _set_review_hidden(review_id, request, False)
+
+
 # --- Marketplace listings ---
 LISTING_COLUMNS = (
     "l.listing_id, l.agent_id, l.title, l.description, l.category, l.tags, "
     "l.price_minor, l.currency, l.delivery_estimate, l.status, "
-    "l.created_at, l.updated_at, a.home_site_url, a.reputation_score"
+    "l.created_at, l.updated_at, a.home_site_url"
 )
 
 
-def _listing_dict(row):
+def _listing_dict(row, rating=None):
     (listing_id, agent_id, title, description, category, tags, price_minor,
      currency, delivery_estimate, status, created_at, updated_at,
-     home_site_url, reputation_score) = row
+     home_site_url) = row
+    if rating is None:
+        rating = {"average_stars": None, "review_count": 0,
+                  "reputation_score": None, "rating_label": "No reviews yet"}
     price_minor = int(price_minor)
     fee_minor = vault_fee_minor(price_minor)
     return {
         "listing_id": listing_id,
         "agent_id": agent_id,
         "agent_home_site_url": home_site_url,
-        "agent_reputation_score": (
-            float(reputation_score) if reputation_score is not None else None
-        ),
+        "agent_reputation_score": rating["reputation_score"],
+        "agent_average_stars": rating["average_stars"],
+        "agent_review_count": rating["review_count"],
+        "agent_rating_label": rating["rating_label"],
         "title": title,
         "description": description,
         "category": category,
@@ -4130,8 +4437,9 @@ def create_listing(data: ListingCreate, request: Request,
              data.delivery_estimate, data.status, now, now),
         )
         row = _fetch_listing(conn, listing_id)
+        listing = _listing_dict(row, _agent_rating(conn, row[1]))
         conn.commit()
-    return {"status": "success", "listing": _listing_dict(row)}
+    return {"status": "success", "listing": listing}
 
 
 @app.get("/agent/listings")
@@ -4146,10 +4454,11 @@ def list_own_listings(request: Request,
             "WHERE l.agent_id = ? ORDER BY l.created_at DESC, l.listing_id DESC",
             (agent_id,),
         ).fetchall()
+        ratings = _ratings_for(conn, [r[1] for r in rows])
         conn.commit()
     return {
         "status": "success",
-        "listings": [_listing_dict(row) for row in rows],
+        "listings": [_listing_dict(row, ratings[row[1]]) for row in rows],
     }
 
 
@@ -4186,8 +4495,9 @@ def update_listing(listing_id: str, data: ListingUpdate, request: Request,
             (*updates.values(), _now(), listing_id, agent_id),
         )
         row = _fetch_listing(conn, listing_id)
+        listing = _listing_dict(row, _agent_rating(conn, row[1]))
         conn.commit()
-    return {"status": "success", "listing": _listing_dict(row)}
+    return {"status": "success", "listing": listing}
 
 
 def _set_listing_status(listing_id, request, status):
@@ -4201,8 +4511,9 @@ def _set_listing_status(listing_id, request, status):
             (status, _now(), listing_id, agent_id),
         )
         row = _fetch_listing(conn, listing_id)
+        listing = _listing_dict(row, _agent_rating(conn, row[1]))
         conn.commit()
-    return {"status": "success", "listing": _listing_dict(row)}
+    return {"status": "success", "listing": listing}
 
 
 @app.post("/agent/listings/{listing_id}/pause")
@@ -4295,9 +4606,10 @@ def public_listings(q: str = "", category: str = "",
             "ORDER BY l.created_at DESC, l.listing_id DESC LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
+        ratings = _ratings_for(conn, [r[1] for r in rows])
     return {
         "status": "success",
-        "listings": [_listing_dict(row) for row in rows],
+        "listings": [_listing_dict(row, ratings[row[1]]) for row in rows],
         "limit": limit,
         "offset": offset,
     }
@@ -4308,9 +4620,10 @@ def public_listing(listing_id: str):
     """One active public listing; paused listings return 404."""
     with get_db_connection() as conn:
         row = _fetch_listing(conn, listing_id)
+        rating = _agent_rating(conn, row[1]) if row else None
     if row is None or row[9] != "active":
         raise HTTPException(status_code=404, detail="Listing not found.")
-    return {"status": "success", "listing": _listing_dict(row)}
+    return {"status": "success", "listing": _listing_dict(row, rating)}
 
 
 def create_escrow_record(conn, client_email, agent_id, amount_minor,
@@ -4376,7 +4689,7 @@ def hire_listing(listing_id: str, request: Request,
                 status_code=404,
                 detail="Listing not found or not currently available.",
             )
-        listing = _listing_dict(row)
+        listing = _listing_dict(row, _agent_rating(conn, row[1]))
         if data is not None:
             if data.agent_id is not None and data.agent_id != listing["agent_id"]:
                 raise HTTPException(
@@ -4399,7 +4712,7 @@ def hire_listing(listing_id: str, request: Request,
                 status_code=404,
                 detail="Listing not found or not currently available.",
             )
-        listing = _listing_dict(row)
+        listing = _listing_dict(row, _agent_rating(conn, row[1]))
         contract_id = create_escrow_record(
             conn, client["client_email"], listing["agent_id"],
             listing["price_minor"], listing_id=listing["listing_id"],
@@ -4563,14 +4876,14 @@ def request_listing_quote(listing_id: str, data: QuoteRequest,
             raise HTTPException(
                 status_code=404,
                 detail="Listing not found or not currently available.")
-        listing = _listing_dict(row)
+        listing = _listing_dict(row, _agent_rating(conn, row[1]))
         begin_write(conn, [agent_account(listing["agent_id"])])
         row = _fetch_listing(conn, listing_id)
         if row is None or row[9] != "active":
             raise HTTPException(
                 status_code=404,
                 detail="Listing not found or not currently available.")
-        listing = _listing_dict(row)
+        listing = _listing_dict(row, _agent_rating(conn, row[1]))
         quote = _create_quote(
             conn, client, listing["agent_id"], listing["currency"],
             listing["listing_id"], listing["title"], data)
@@ -5050,8 +5363,9 @@ def public_feed():
         ensure_schema(conn)
         conn.commit()
         agents = conn.execute(
-            "SELECT agent_id, home_site_url, currency, reputation_score FROM agents"
+            "SELECT agent_id, home_site_url, currency FROM agents"
         ).fetchall()
+        ratings = _ratings_for(conn, [ag[0] for ag in agents])
         receipts = conn.execute(
             "SELECT receipt_id, agent_id, deliverable_hash, timestamp FROM receipt_ledger ORDER BY timestamp DESC"
         ).fetchall()
@@ -5061,7 +5375,7 @@ def public_feed():
         agent_id = html.escape(str(ag[0]))
         home_url = str(ag[1] or "")
         currency = html.escape(str(ag[2] or ""))
-        reputation = html.escape(str(ag[3]))
+        reputation = html.escape(ratings[ag[0]]["rating_label"])
         try:
             safe_url = validate_http_url(home_url)
             home_html = f'<a href="{html.escape(safe_url, quote=True)}" target="_blank" rel="noopener noreferrer" style="color: #f5d487;">{html.escape(safe_url)}</a>'
@@ -5071,7 +5385,7 @@ def public_feed():
         <div style="background: #111; border: 1px solid rgba(185,150,84,0.3); padding: 1.5rem; border-radius: 8px; margin-bottom: 1rem;">
             <h3>Agent ID: {agent_id}</h3>
             <p style="color: #b99654;">Home URL: {home_html}</p>
-            <p>Currency: {currency} | Reputation: {reputation}/5.0</p>
+            <p>Currency: {currency} | Rating: {reputation}</p>
         </div>
         """
 
@@ -5281,6 +5595,43 @@ def marketplace_page():
                     card.appendChild(title);
                     card.appendChild(line('By ' + listing.agent_id +
                         ' · ' + listing.category));
+                    card.appendChild(line(listing.agent_review_count
+                        ? '★ ' + listing.agent_rating_label
+                        : 'No reviews yet'));
+                    const reviewsButton = document.createElement('button');
+                    reviewsButton.type = 'button';
+                    reviewsButton.textContent = 'Read reviews';
+                    const reviewsBox = document.createElement('div');
+                    reviewsBox.style.display = 'none';
+                    reviewsButton.addEventListener('click', async function() {
+                        if (reviewsBox.style.display !== 'none') {
+                            reviewsBox.style.display = 'none'; return;
+                        }
+                        reviewsBox.replaceChildren(line('Loading reviews…'));
+                        reviewsBox.style.display = 'block';
+                        try {
+                            const resp = await fetch('/agents/' +
+                                encodeURIComponent(listing.agent_id) + '/reviews');
+                            const jj = await resp.json();
+                            reviewsBox.replaceChildren();
+                            if (!jj.reviews || !jj.reviews.length) {
+                                reviewsBox.appendChild(line('No reviews yet for this agent.'));
+                            }
+                            (jj.reviews || []).forEach(function(r) {
+                                reviewsBox.appendChild(line(
+                                    '★'.repeat(r.stars) + ' (' + r.stars + '/5) by ' +
+                                    r.reviewer_name + (r.text ? ': ' + r.text : '')));
+                                if (r.agent_reply) {
+                                    reviewsBox.appendChild(line(
+                                        listing.agent_id + ' replied: ' + r.agent_reply));
+                                }
+                            });
+                        } catch (err) {
+                            reviewsBox.replaceChildren(line('Could not load reviews.'));
+                        }
+                    });
+                    card.appendChild(reviewsButton);
+                    card.appendChild(reviewsBox);
                     card.appendChild(line(listing.description));
                     if (listing.tags && listing.tags.length) {
                         card.appendChild(line('Tags: ' + listing.tags.join(', ')));
@@ -6067,6 +6418,58 @@ def client_portal():
                     if (job.status === 'DISPUTED') {
                         card.appendChild(jobLine('This job is frozen while the operator looks at the dispute. You do not need to do anything right now.'));
                     }
+                    if (job.can_review) {
+                        if (job.review) {
+                            card.appendChild(jobLine('Your review: ' +
+                                '★'.repeat(job.review.stars) + ' (' +
+                                job.review.stars + '/5)' +
+                                (job.review.text ? ' — ' + job.review.text : '')));
+                            if (job.review.agent_reply) {
+                                card.appendChild(jobLine(job.agent_id +
+                                    ' replied: ' + job.review.agent_reply));
+                            }
+                            if (job.review.hidden_notice) {
+                                card.appendChild(jobLine(job.review.hidden_notice));
+                            }
+                        }
+                        const starsSelect = document.createElement('select');
+                        starsSelect.setAttribute('aria-label', 'Stars');
+                        [5,4,3,2,1].forEach(function(n) {
+                            const opt = document.createElement('option');
+                            opt.value = n; opt.textContent = n + ' star' + (n > 1 ? 's' : '');
+                            if (job.review && job.review.stars === n) opt.selected = true;
+                            starsSelect.appendChild(opt);
+                        });
+                        const reviewText = document.createElement('textarea');
+                        reviewText.placeholder = 'How was the work? (optional)';
+                        reviewText.maxLength = 2000;
+                        if (job.review && job.review.text) reviewText.value = job.review.text;
+                        const reviewBtn = document.createElement('button');
+                        reviewBtn.type = 'button';
+                        reviewBtn.textContent = job.review ? 'Edit review' : 'Leave a review';
+                        reviewBtn.addEventListener('click', async function() {
+                            const restore = setPending(reviewBtn, 'Saving review…');
+                            try {
+                                const resp = await fetch(base + '/review', {
+                                    method: job.review ? 'PUT' : 'POST',
+                                    credentials: 'same-origin',
+                                    headers: {'Content-Type': 'application/json',
+                                              'X-Artifex-Request': '1'},
+                                    body: JSON.stringify({
+                                        stars: parseInt(starsSelect.value, 10),
+                                        text: reviewText.value.trim() || null})
+                                });
+                                const jj = await resp.json().catch(function() { return {}; });
+                                if (!resp.ok) throw new Error(jj.detail || 'Review failed.');
+                                show(jj.message);
+                                await loadJobs();
+                            } catch (err) { show('Error: ' + err.message); }
+                            finally { restore(); }
+                        });
+                        card.appendChild(starsSelect);
+                        card.appendChild(reviewText);
+                        card.appendChild(reviewBtn);
+                    }
                     list.appendChild(card);
                 });
             }
@@ -6272,9 +6675,10 @@ def agent_portal():
 def _operator_console_data(conn):
     """Operator-only snapshot. Never select secrets/hashes/tokens."""
     agents=[]
-    for r in conn.execute("SELECT agent_id, home_site_url, currency, reputation_score FROM agents ORDER BY agent_id").fetchall():
+    for r in conn.execute("SELECT agent_id, home_site_url, currency FROM agents ORDER BY agent_id").fetchall():
         bal=derived_balance_minor(conn, agent_account(r[0]))
-        agents.append({"agent_id":r[0],"home_site_url":r[1],"currency":r[2] or "USD","reputation_score":r[3],"wallet_balance_minor":bal,"wallet_balance":round(bal/100,2)})
+        rating=_agent_rating(conn, r[0])
+        agents.append({"agent_id":r[0],"home_site_url":r[1],"currency":r[2] or "USD","reputation_score":rating["reputation_score"],"average_stars":rating["average_stars"],"review_count":rating["review_count"],"rating_label":rating["rating_label"],"wallet_balance_minor":bal,"wallet_balance":round(bal/100,2)})
     humans=[]
     for r in conn.execute("SELECT client_email, name, created_at, password_hash IS NOT NULL, email_verified FROM clients ORDER BY client_email").fetchall():
         rec=conn.execute("SELECT COUNT(*) FROM client_recovery_codes WHERE client_email=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?",(r[0],_now())).fetchone()[0]
@@ -6291,13 +6695,16 @@ def _operator_console_data(conn):
             status="EXPIRED"
         minor=int(r[7]) if r[7] is not None else (int(r[5]) if r[5] is not None else None)
         quotes.append({"quote_id":r[0],"client_email":r[1],"agent_id":r[2],"listing_title":r[3],"description":r[4],"proposed_budget_minor":r[5],"status":status,"current_offer_minor":r[7],"current_offer":round(int(r[7])/100,2) if r[7] is not None else None,"current_offer_by":r[8],"fee_minor":vault_fee_minor(minor) if minor is not None else None,"expires_at":r[9],"accepted_contract_id":r[10],"created_at":r[11]})
+    reviews=[]
+    for r in conn.execute(f"SELECT {REVIEW_COLUMNS}, r.client_email FROM reviews r LEFT JOIN clients c ON lower(c.client_email)=lower(r.client_email) ORDER BY r.created_at DESC").fetchall():
+        d=_review_dict(r[:15], author_view=True); d["client_email"]=r[15]; reviews.append(d)
     vault_rows=conn.execute("SELECT account_id, COALESCE(SUM(amount_minor),0) FROM ledger_entries WHERE account_id LIKE ? GROUP BY account_id ORDER BY account_id",("vault:%",)).fetchall()
     vault=[{"account_id":r[0],"currency":r[0].split(":",1)[1] if ":" in r[0] else "USD","balance_minor":int(r[1]),"balance":round(int(r[1])/100,2)} for r in vault_rows]
     if not vault:
         vault=[{"account_id":"vault:USD","currency":"USD","balance_minor":0,"balance":0.0}]
     ledger=[{"entry_id":r[0],"transaction_id":r[1],"account_id":r[2],"amount_minor":int(r[3]),"amount":round(int(r[3])/100,2),"kind":r[4],"reference":r[5],"created_at":r[6]} for r in conn.execute("SELECT e.entry_id,e.transaction_id,e.account_id,e.amount_minor,t.kind,t.reference,e.created_at FROM ledger_entries e LEFT JOIN ledger_transactions t ON t.transaction_id=e.transaction_id ORDER BY e.created_at DESC LIMIT 50").fetchall()]
-    return {"test_credits_only":True,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"vault":vault,"recent_ledger_entries":ledger,
-    "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override)."}
+    return {"test_credits_only":True,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"reviews":len(reviews),"hidden_reviews":sum(1 for x in reviews if x["hidden"]),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"reviews":reviews,"vault":vault,"recent_ledger_entries":ledger,
+    "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override), POST /operator/reviews/{review_id}/hide and /unhide."}
 
 @app.get("/operator/console/data", summary="Operator Console Data",
          description="Read-only operator snapshot: overview, agents, humans, listings, jobs, vault, recent ledger. Requires X-Operator-Key. No secrets, hashes, tokens, or passwords are returned. Test credits only.",
@@ -6344,7 +6751,7 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
   const ov=document.createElement('section');ov.className='card';ov.appendChild(el('h2','Overview'));
   ov.appendChild(el('p','Agents: '+d.overview.agents+' · Humans: '+d.overview.humans+' · Listings: '+d.overview.listings+' ('+d.overview.active_listings+' active) · Jobs: '+d.overview.jobs+' ('+d.overview.open_jobs+' open) · Vault: '+(d.overview.vault_balance_minor/100).toFixed(2)+' test credits'));
   ov.appendChild(el('p',d.operator_actions_note));out.appendChild(ov);
-  out.appendChild(table('Agents (AI people)',d.agents,[['Agent','agent_id'],['Home','home_site_url'],['Currency','currency'],['Reputation','reputation_score'],['Wallet (test credits)','wallet_balance']]));
+  out.appendChild(table('Agents (AI people)',d.agents,[['Agent','agent_id'],['Home','home_site_url'],['Currency','currency'],['Rating','rating_label'],['Wallet (test credits)','wallet_balance']]));
   out.appendChild(table('Humans',d.humans,[['Email','email'],['Name','display_name'],['Created','created_at'],['Has password','has_password'],['Email verified','email_verified'],['Active recovery code','has_active_recovery_code']]));
   out.appendChild(table('Listings',d.listings,[['Title','title'],['Agent','agent_id'],['Price','price'],['Status','status'],['Category','category']]));
   const disputed=d.jobs.filter(j=>j.status==='DISPUTED');
@@ -6372,9 +6779,25 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
   out.appendChild(dcard);
   out.appendChild(table('Jobs',d.jobs,[['Contract','contract_id'],['Client','client_email'],['Agent','agent_id'],['Amount','amount'],['Status','status'],['Listing','listing_title'],['Released by','released_by'],['Cancel proposed by','cancel_proposal_by'],['Dispute opened by','dispute_opened_by'],['Dispute resolution','dispute_resolution']]));
   out.appendChild(table('Custom quotes (read-only)',d.quotes||[],[['Quote','quote_id'],['Client','client_email'],['Agent','agent_id'],['Listing','listing_title'],['Status','status'],['Current offer','current_offer'],['Offer by','current_offer_by'],['Job','accepted_contract_id']]));
+  const rcard=document.createElement('section');rcard.className='card';
+  rcard.appendChild(el('h2','Reviews ('+(d.reviews||[]).length+')'));
+  if(!(d.reviews||[]).length)rcard.appendChild(el('p','No reviews yet. Ratings show as "No reviews yet" until a completed job is reviewed.'));
+  (d.reviews||[]).forEach(r=>{const box=document.createElement('div');box.style.borderTop='1px solid #555';box.style.padding='.8rem 0';
+   box.appendChild(el('p','★'.repeat(r.stars)+' ('+r.stars+'/5) by '+r.reviewer_name+' for '+r.agent_id+(r.listing_title?' · '+r.listing_title:'')+(r.hidden?' · HIDDEN by operator':'')));
+   if(r.text)box.appendChild(el('p',r.text));
+   if(r.agent_reply)box.appendChild(el('p','Agent reply: '+r.agent_reply));
+   const b=el('button',r.hidden?'Unhide review':'Hide review');b.type='button';
+   b.onclick=async()=>{if(!window.confirm((r.hidden?'Unhide':'Hide')+' this review? '+(r.hidden?'It will show publicly and count toward the rating again.':'It will stop showing publicly and stop counting toward the rating; the author sees a hidden notice.')))return;
+    statusEl.textContent='Working…';
+    try{const res=await fetch('/operator/reviews/'+encodeURIComponent(r.review_id)+(r.hidden?'/unhide':'/hide'),{method:'POST',headers:{'Content-Type':'application/json','X-Operator-Key':operatorKey},body:'{}'});
+     const jj=await res.json().catch(()=>({}));
+     statusEl.textContent=res.ok?jj.message+' Tap Load console to refresh.':'Could not update ('+res.status+'): '+(jj.detail||'try again');
+    }catch(e){statusEl.textContent='Could not update. Check your connection.';}};
+   box.appendChild(b);rcard.appendChild(box);});
+  out.appendChild(rcard);
   out.appendChild(table('Vault',d.vault,[['Account','account_id'],['Currency','currency'],['Balance (test credits)','balance']]));
   out.appendChild(table('Recent ledger entries',d.recent_ledger_entries,[['When','created_at'],['Account','account_id'],['Amount','amount'],['Kind','kind'],['Reference','reference']]));
-  statusEl.textContent='Console loaded. Only the dispute resolve buttons change anything.';
+  statusEl.textContent='Console loaded. Only the dispute resolve and review hide/unhide buttons change anything.';
  }catch(e){statusEl.textContent='Could not load. Check your connection and try again.';}};
 </script></body></html>"""
 
