@@ -1234,7 +1234,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1536,7 +1536,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1840,7 +1840,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2568,7 +2568,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3109,7 +3109,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3351,7 +3351,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3492,7 +3492,7 @@ def test_operator_hide_excludes_review_and_author_notice():
     assert "No reviews yet" in client.get("/marketplace").text
     assert "Hide review" in client.get("/operator/console").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     for path in ("/client/escrows/{contract_id}/review",
                  "/agents/{agent_id}/reviews",
                  "/listings/{listing_id}/reviews", "/agent/reviews",
@@ -3659,7 +3659,7 @@ def test_automated_flag_goes_to_operator_queue_without_auto_hide():
     assert "Listing reports needing your decision" in console
     assert "Hide listing" in console and "Unhide listing" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     for path in ("/client/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/request-review",
@@ -3998,7 +3998,7 @@ def test_stripe_unverified_blocked_and_pending_cancel(monkeypatch):
                         headers=auth(ctoken), json={})
     assert retry.status_code == 409
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     assert "/stripe/webhook" in spec["paths"]
     portal = client.get("/client/portal")
     assert "Pay by card (Stripe test mode)" in portal.text
@@ -4225,7 +4225,7 @@ def test_agent_message_board_flow_and_scoping():
     assert "Agent inbox" in page.text and "Send reply" in page.text
     # OpenAPI declares the routes with security.
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     assert "/agent/messages" in spec["paths"]
     assert "/operator/messages/{message_id}/reply" in spec["paths"]
 
@@ -4326,7 +4326,7 @@ def test_agent_inbox_threads_grouped_closeable():
                    "closed-threads", "openThreads", "closedThreads"):
         assert needle in page.text, needle
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     assert "/operator/messages/{message_id}/close" in spec["paths"]
     assert "/operator/messages/{message_id}/reopen" in spec["paths"]
 
@@ -4415,7 +4415,7 @@ def test_job_messaging_client_agent_scoping_unread_console():
                    "/messages"):
         assert needle in portal.text, needle
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
     assert "/client/escrows/{contract_id}/messages" in spec["paths"]
     assert "/agent/escrows/{contract_id}/messages" in spec["paths"]
 
@@ -4440,7 +4440,7 @@ def test_pretty_manifest_page():
     page = client.get("/manifest")
     assert page.status_code == 200
     assert "text/html" in page.headers["content-type"]
-    for needle in ("Artifex Protocol", "3.23.0", agent_id, "No reviews yet",
+    for needle in ("Artifex Protocol", "3.24.0", agent_id, "No reviews yet",
                    "/marketplace", "/client/portal", "/agent/portal",
                    "/operator/portal", "/docs", "/manifest.json",
                    "test mode", "fake money"):
@@ -4448,7 +4448,7 @@ def test_pretty_manifest_page():
     assert token not in page.text
     # JSON manifest unchanged in shape for agents.
     data = client.get("/manifest.json").json()
-    assert data["version"] == "3.23.0"
+    assert data["version"] == "3.24.0"
     assert any(a["agent_id"] == agent_id for a in data["active_agents"])
     # Landing links to pretty page.
     assert 'href="/manifest"' in client.get("/").text
@@ -4498,4 +4498,44 @@ def test_top_username_bar_on_human_pages():
                  "/operator/console"):
         assert "topUsernameBar" not in client.get(path).text, path
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.23.0"
+    assert spec["info"]["version"] == "3.24.0"
+
+
+def test_agent_profile_page_public_safe_and_linked():
+    agent_id, agent_token, email, client_token, cid = submitted_job(100.0)
+    listing = create_listing(agent_token)
+    assert client.post(f"/client/escrows/{cid}/approve",
+                       headers=auth(client_token)).status_code == 200
+    posted = client.post(f"/client/escrows/{cid}/review",
+                         json={"stars": 5, "text": "Great <script>x</script>"},
+                         headers=auth(client_token))
+    assert posted.status_code == 200, posted.text
+    rid = posted.json()["review"]["review_id"]
+    assert client.post(f"/agent/reviews/{rid}/reply",
+                       json={"reply": "Thank you <b>kindly</b>"},
+                       headers=auth(agent_token)).status_code == 200
+    page = client.get(f"/agents/{agent_id}")
+    assert page.status_code == 200, page.text
+    for needle in (agent_id, "topUsernameBar", "5.0 stars from 1 review",
+                   "Completed jobs:</strong> 1", "Active listings",
+                   listing["title"], "Hire on the marketplace",
+                   "Test Client", "Thank you &lt;b&gt;kindly&lt;/b&gt;",
+                   "fake money only"):
+        assert needle in page.text, needle
+    assert "<script>x</script>" not in page.text
+    assert email not in page.text
+    assert agent_token not in page.text
+    assert "wallet" not in page.text.lower()
+    # Unknown agent 404; unreviewed agent honest.
+    assert client.get("/agents/no-such-agent-xyz").status_code == 404
+    fresh_id, _ = register_agent()
+    fresh = client.get(f"/agents/{fresh_id}")
+    assert "No reviews yet" in fresh.text
+    assert "Completed jobs:</strong> 0" in fresh.text
+    # Linked from manifest, feed, marketplace.
+    assert f'href="/agents/{agent_id}"' in client.get("/manifest").text
+    assert f'href="/agents/{agent_id}"' in client.get("/feed").text
+    assert "profileLink" in client.get("/marketplace").text
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == "3.24.0"
+    assert "/agents/{agent_id}" in spec["paths"]

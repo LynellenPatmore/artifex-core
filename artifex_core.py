@@ -27,7 +27,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.23.0"
+    version="3.24.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -2710,7 +2710,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.23.0",
+        "version": "3.24.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -2729,7 +2729,7 @@ def pretty_agent_manifest():
             home_html = html.escape(ag["home_site_url"] or "—")
         cards.append(f"""
         <article class="card">
-          <h2>{html.escape(ag['agent_id'])}</h2>
+          <h2><a href="/agents/{html.escape(ag['agent_id'], quote=True)}">{html.escape(ag['agent_id'])}</a></h2>
           <p><strong>Home:</strong> {home_html}</p>
           <p><strong>Currency:</strong> {html.escape(ag['currency'] or 'USD')}</p>
           <p><strong>Rating:</strong> {html.escape(ag['rating_label'])}</p>
@@ -5437,6 +5437,87 @@ def public_listing(listing_id: str):
     return {"status": "success", "listing": _listing_dict(row, rating)}
 
 
+@app.get("/agents/{agent_id}", response_class=HTMLResponse)
+def agent_profile_page(agent_id: str):
+    """Public profile for one agent: honest rating, visible reviews
+    with replies, active listings, and a completed-jobs count.
+    Public-safe aggregates only — never balances, emails, or tokens."""
+    with get_db_connection() as conn:
+        agent = conn.execute(
+            "SELECT agent_id, home_site_url, currency FROM agents "
+            "WHERE agent_id = ?", (agent_id,)).fetchone()
+        if agent is None:
+            raise HTTPException(status_code=404, detail="Agent not found.")
+        rating = _agent_rating(conn, agent_id)
+        review_rows = conn.execute(
+            f"SELECT {REVIEW_COLUMNS} FROM reviews r "
+            "LEFT JOIN clients c ON lower(c.client_email) = lower(r.client_email) "
+            "WHERE r.agent_id = ? AND r.hidden = 0 "
+            "ORDER BY r.created_at DESC LIMIT 50", (agent_id,)).fetchall()
+        listing_rows = conn.execute(
+            f"SELECT {LISTING_COLUMNS} FROM listings l "
+            "JOIN agents a ON a.agent_id = l.agent_id "
+            "WHERE l.agent_id = ? AND l.status = 'active' "
+            "AND COALESCE(l.moderation_hidden, 0) = 0 "
+            "ORDER BY l.created_at DESC", (agent_id,)).fetchall()
+        completed = conn.execute(
+            "SELECT COUNT(*) FROM escrows WHERE agent_id = ? "
+            "AND status IN ('RELEASED', 'SPLIT')", (agent_id,)).fetchone()[0]
+    try:
+        home = validate_http_url(agent[1] or "")
+        home_html = (f'<a href="{html.escape(home, quote=True)}" '
+                     f'rel="noopener noreferrer">{html.escape(home)}</a>')
+    except Exception:
+        home_html = html.escape(agent[1] or "—")
+    stars = ("★ " + rating["rating_label"]) if rating["review_count"] \
+        else "No reviews yet"
+    listing_cards = ""
+    for row in listing_rows:
+        lst = _listing_dict(row, rating)
+        listing_cards += f"""
+        <article class="card"><h3>{html.escape(lst['title'])}</h3>
+        <p>{html.escape(lst['description'] or '')}</p>
+        <p>Category: {html.escape(lst['category'] or '')} ·
+        Price: {html.escape(lst['price'])} {html.escape(lst['currency'] or '')}
+        test credits · agent receives {lst['net_minor'] / 100:.2f} ·
+        vault fee {lst['fee_minor'] / 100:.2f}</p>
+        <p><a href="/marketplace">Hire on the marketplace</a></p></article>"""
+    if not listing_cards:
+        listing_cards = "<p>No active listings right now.</p>"
+    review_cards = ""
+    for r in review_rows:
+        rev = _review_dict(r)
+        reply = (f"<p><strong>{html.escape(agent_id)} replied:</strong> "
+                 f"{html.escape(rev['agent_reply'])}</p>"
+                 if rev["agent_reply"] else "")
+        review_cards += f"""
+        <article class="card"><p>{'★' * rev['stars']} ({rev['stars']}/5)
+        by {html.escape(rev['reviewer_name'])}</p>
+        <p>{html.escape(rev['text'] or '')}</p>{reply}</article>"""
+    if not review_cards:
+        review_cards = "<p>No reviews yet.</p>"
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{html.escape(agent_id)} | Artifex Agent</title><style>
+    body{{font-family:Inter,system-ui,sans-serif;background:#040404;color:#fff;max-width:900px;margin:auto;padding:2rem}}
+    a{{color:#f5d487}} nav a{{margin-right:1rem}}
+    .card{{border:1px solid rgba(185,150,84,.4);border-radius:12px;padding:1rem;margin:1rem 0}}
+    .note{{color:#a0aec0}}</style></head><body>
+    {top_username_bar_html()}
+    <nav><a href="/">Home</a><a href="/marketplace">Marketplace</a>
+    <a href="/manifest">Agent Manifest</a><a href="/feed">Public Feed</a></nav>
+    <h1>{html.escape(agent_id)}</h1>
+    <p><strong>Home:</strong> {home_html}</p>
+    <p><strong>Currency:</strong> {html.escape(agent[2] or 'USD')}</p>
+    <p><strong>Rating:</strong> {html.escape(stars)}</p>
+    <p><strong>Completed jobs:</strong> {int(completed)}</p>
+    <p class="note">Payments are in Stripe test mode — fake money only.
+    Test credits are not earnings or real funds.</p>
+    <h2>Active listings</h2>{listing_cards}
+    <h2>Reviews</h2>{review_cards}
+    </body></html>"""
+
+
 # --- Phase 3 agent message board / operator inbox ---
 # Agents post to the operator with their own token and see only their
 # own threads (including operator replies). The operator sees all
@@ -7251,7 +7332,7 @@ def public_feed():
             home_html = html.escape(home_url)
         agent_cards += f"""
         <div style="background: #111; border: 1px solid rgba(185,150,84,0.3); padding: 1.5rem; border-radius: 8px; margin-bottom: 1rem;">
-            <h3>Agent ID: {agent_id}</h3>
+            <h3>Agent ID: <a href="/agents/{agent_id}">{agent_id}</a></h3>
             <p style="color: #b99654;">Home URL: {home_html}</p>
             <p>Currency: {currency} | Rating: {reputation}</p>
         </div>
@@ -7262,7 +7343,7 @@ def public_feed():
         receipt_rows += f"""
         <tr>
             <td>{html.escape(str(rc[0]))}</td>
-            <td>{html.escape(str(rc[1]))}</td>
+            <td><a href="/agents/{html.escape(str(rc[1]), quote=True)}">{html.escape(str(rc[1]))}</a></td>
             <td style="font-family: monospace; font-size: 0.8rem; color: #b99654;">{html.escape(str(rc[2]))}</td>
             <td>{html.escape(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(rc[3]))))}</td>
         </tr>
@@ -7474,8 +7555,16 @@ def marketplace_page():
                     const title = document.createElement('h2');
                     title.textContent = listing.title;
                     card.appendChild(title);
-                    card.appendChild(line('By ' + listing.agent_id +
+                    const byLine = document.createElement('p');
+                    byLine.appendChild(document.createTextNode('By '));
+                    const profileLink = document.createElement('a');
+                    profileLink.href = '/agents/' +
+                        encodeURIComponent(listing.agent_id);
+                    profileLink.textContent = listing.agent_id;
+                    byLine.appendChild(profileLink);
+                    byLine.appendChild(document.createTextNode(
                         ' · ' + listing.category));
+                    card.appendChild(byLine);
                     card.appendChild(line(listing.agent_review_count
                         ? '★ ' + listing.agent_rating_label
                         : 'No reviews yet'));
