@@ -22,12 +22,12 @@ from decimal import Decimal, InvalidOperation
 from email.message import EmailMessage
 from email.utils import formataddr, parseaddr
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.16.0"
+    version="3.17.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -504,6 +504,41 @@ def ensure_schema(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_listing_reports_status ON listing_reports (status, created_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_listing_reports_listing ON listing_reports (listing_id, status)")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_listing_reports_one_open ON listing_reports (listing_id, reporter_type, reporter_id) WHERE status = 'open'")
+    # Phase 4a Stripe TEST-mode payments. payment_mode distinguishes
+    # test-credit jobs (default, unchanged) from stripe_test jobs, which
+    # start PENDING_PAYMENT and only become FUNDED_ESCROW on a verified
+    # checkout.session.completed webhook. Real-money ledger entries use
+    # distinct *_real accounts so they never mix with test credits.
+    for _col, _type in (
+        ("payment_mode", "TEXT DEFAULT 'test_credits'"),
+        ("processing_fee_minor", "BIGINT"),
+        ("stripe_checkout_session_id", "TEXT"),
+        ("stripe_payment_intent_id", "TEXT"),
+        ("stripe_charge_id", "TEXT"),
+        ("stripe_transfer_id", "TEXT"),
+        ("stripe_refund_id", "TEXT"),
+        ("paid_at", number_type),
+    ):
+        _add_column_if_missing(conn, "escrows", _col, _type)
+    # Payout owner: Stripe can only pay a verified legal person, so each
+    # agent designates a human payout owner with a Connect account.
+    for _col, _type in (
+        ("payout_owner_email", "TEXT"),
+        ("stripe_account_id", "TEXT"),
+        ("payout_onboarding_status", "TEXT"),
+        ("payout_charges_enabled", "BIGINT"),
+        ("payout_payouts_enabled", "BIGINT"),
+        ("payout_details_submitted", "BIGINT"),
+    ):
+        _add_column_if_missing(conn, "agents", _col, _type)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+            event_id TEXT PRIMARY KEY,
+            event_type TEXT NOT NULL,
+            contract_id TEXT,
+            processed_at {number_type} NOT NULL
+        )
+    """)
 
 
 def _add_column_if_missing(conn, table, column, column_type):
@@ -1338,6 +1373,283 @@ def issue_and_send_verification_code(client_email: str, request=None):
             conn.commit()
         return "limited"
     return "sent"
+
+
+# --- Phase 4a: Stripe TEST-mode payments ---
+# Safety rails, in order: payments are OFF unless
+# ARTIFEX_PAYMENTS_ENABLED is explicitly true; even then only a
+# sk_test_ key is accepted. A live key (sk_live_) is refused with a
+# clear error and nothing is charged -- going live is a separate,
+# deliberate pilot decision, never a config accident. Stripe is
+# called over HTTPS with stdlib urllib (same pattern as Brevo):
+# no new dependency, form-encoded like Stripe's API expects, and
+# tests fake urllib.request.urlopen so no network/keys are needed.
+STRIPE_API_BASE = "https://api.stripe.com/v1"
+
+
+def payments_enabled() -> bool:
+    return (os.environ.get("ARTIFEX_PAYMENTS_ENABLED") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def stripe_config():
+    """Return test-mode config, or raise 503 explaining exactly why not.
+
+    Never returns or logs the key. Live keys are refused outright.
+    """
+    if not payments_enabled():
+        raise HTTPException(status_code=503, detail=(
+            "Payments are disabled. Artifex is running in test-credits "
+            "mode; set ARTIFEX_PAYMENTS_ENABLED=true with Stripe TEST "
+            "keys to enable test-mode payments."))
+    api_key = (os.environ.get("STRIPE_API_KEY") or "").strip()
+    if api_key.startswith("sk_live_") or api_key.startswith("rk_live_"):
+        raise HTTPException(status_code=503, detail=(
+            "Refusing to use a LIVE Stripe key. This build is test-mode "
+            "only: replace STRIPE_API_KEY in Render with the test key "
+            "(it starts with sk_test_) from Stripe's test mode. Nothing "
+            "was charged."))
+    if not api_key.startswith("sk_test_"):
+        raise HTTPException(status_code=503, detail=(
+            "Stripe test payments are enabled but STRIPE_API_KEY is "
+            "missing or is not a test key (it must start with "
+            "sk_test_). Add the TEST key in Render; never paste a live "
+            "key until the pilot decision."))
+    webhook_secret = (os.environ.get("STRIPE_WEBHOOK_SECRET") or "").strip()
+    return {"api_key": api_key, "webhook_secret": webhook_secret,
+            "timeout": 15}
+
+
+def processing_fee_minor(amount_minor: int) -> int:
+    """Stripe US card processing estimate: 2.9% + 30c, rounded half up.
+
+    Shown as its own honest checkout line (Lynellen's decision
+    2026-12-27); the vault rule is untouched. The buyer pays
+    price + this fee, so the agent side still nets price - vault fee.
+    """
+    return (amount_minor * 29 + 500) // 1000 + 30
+
+
+def _flatten_stripe_params(params, prefix=""):
+    items = []
+    for key, value in (params or {}).items():
+        name = f"{prefix}[{key}]" if prefix else key
+        if isinstance(value, dict):
+            items.extend(_flatten_stripe_params(value, name))
+        elif isinstance(value, (list, tuple)):
+            for i, item in enumerate(value):
+                if isinstance(item, dict):
+                    items.extend(_flatten_stripe_params(item, f"{name}[{i}]"))
+                else:
+                    items.append((f"{name}[{i}]", item))
+        elif isinstance(value, bool):
+            items.append((name, "true" if value else "false"))
+        elif value is not None:
+            items.append((name, value))
+    return items
+
+
+def stripe_api_request(config, method, path, params=None,
+                       idempotency_key=None):
+    """One Stripe API call. Raises HTTPException(502) on any failure,
+    logging only the error type/status -- never keys or card data."""
+    data = urlencode(_flatten_stripe_params(params)).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {config['api_key']}",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+    }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    request = urllib.request.Request(
+        STRIPE_API_BASE + path,
+        data=data if method != "GET" else None,
+        method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(
+                request, timeout=config.get("timeout", 15)) as response:
+            body = response.read()
+            status = int(getattr(response, "status", 200))
+    except urllib.error.HTTPError as exc:
+        logging.warning("Stripe API request failed (%s)", exc.code)
+        raise HTTPException(status_code=502, detail=(
+            f"Stripe test-mode request failed (HTTP {exc.code}). "
+            "No money moved; check the test keys / connected account "
+            "and try again."))
+    except Exception as exc:  # network, timeout, DNS...
+        logging.warning("Stripe API request failed (%s)",
+                        type(exc).__name__)
+        raise HTTPException(status_code=502, detail=(
+            "Could not reach Stripe test mode. No money moved; "
+            "try again in a moment."))
+    if not 200 <= status < 300:
+        raise HTTPException(status_code=502, detail=(
+            f"Stripe test-mode request failed (HTTP {status}). "
+            "No money moved."))
+    try:
+        return json.loads(body.decode("utf-8")) if body else {}
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=502, detail=(
+            "Stripe test mode returned an unreadable response. "
+            "No money was confirmed moved."))
+
+
+def _public_base_url(request):
+    base = (os.environ.get("ARTIFEX_PUBLIC_URL") or "").strip().rstrip("/")
+    if base.startswith(("http://", "https://")):
+        return base
+    return str(request.base_url).rstrip("/")
+
+
+def _escrow_payment_fields(row_payment_mode, processing_minor):
+    return {
+        "payment_mode": row_payment_mode or "test_credits",
+        "processing_fee_minor": (
+            int(processing_minor) if processing_minor is not None else None),
+    }
+
+
+def _start_stripe_checkout(contract_id, request):
+    """Create a Stripe Checkout Session for a PENDING_PAYMENT job.
+
+    Line items: job price + the processing-fee line, disclosed.
+    The job is NOT funded here -- only the verified webhook funds it.
+    """
+    config = stripe_config()
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT client_email, agent_id, amount, amount_minor, status, "
+            "listing_title, payment_mode, processing_fee_minor "
+            "FROM escrows WHERE contract_id = ?", (contract_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404,
+                                detail="Escrow contract not found.")
+        if row[6] != "stripe_test":
+            raise HTTPException(status_code=409, detail=(
+                "This job is a test-credit job; it has no card payment."))
+        if row[4] != "PENDING_PAYMENT":
+            raise HTTPException(status_code=409, detail=(
+                f"This job is {row[4]}; it cannot be paid now."))
+        amount_minor = escrow_amount_minor(row[2], row[3])
+        proc_minor = (int(row[7]) if row[7] is not None
+                      else processing_fee_minor(amount_minor))
+        title = row[5] or f"Artifex job for {row[1]}"
+        client_email, agent_id = row[0], row[1]
+    base = _public_base_url(request)
+    session = stripe_api_request(config, "POST", "/checkout/sessions", {
+        "mode": "payment",
+        "customer_email": client_email,
+        "success_url": f"{base}/client/portal?payment=success&contract_id={contract_id}",
+        "cancel_url": f"{base}/client/portal?payment=cancelled&contract_id={contract_id}",
+        "client_reference_id": contract_id,
+        "metadata": {"contract_id": contract_id, "agent_id": agent_id,
+                     "artifex_mode": "stripe_test"},
+        "payment_intent_data": {
+            "transfer_group": contract_id,
+            "metadata": {"contract_id": contract_id,
+                         "agent_id": agent_id,
+                         "artifex_mode": "stripe_test"},
+        },
+        "line_items": [
+            {"quantity": 1, "price_data": {
+                "currency": "usd", "unit_amount": amount_minor,
+                "product_data": {"name": title}}},
+            {"quantity": 1, "price_data": {
+                "currency": "usd", "unit_amount": proc_minor,
+                "product_data": {"name": (
+                    "Stripe processing fee (goes to Stripe, "
+                    "not Artifex)")}}},
+        ],
+    }, idempotency_key=f"checkout:{contract_id}:{uuid.uuid4().hex[:8]}")
+    with get_db_connection() as conn:
+        begin_write(conn, [f"escrow:{contract_id}"])
+        conn.execute(
+            "UPDATE escrows SET stripe_checkout_session_id = ?, "
+            "processing_fee_minor = ? WHERE contract_id = ? "
+            "AND status = 'PENDING_PAYMENT'",
+            (session.get("id"), proc_minor, contract_id))
+        conn.commit()
+    return {
+        "checkout_url": session.get("url"),
+        "checkout_session_id": session.get("id"),
+        "amount_minor": amount_minor,
+        "processing_fee_minor": proc_minor,
+        "total_minor": amount_minor + proc_minor,
+    }
+
+
+def _stripe_transfer_for_release(conn, contract_id, agent_id, net_minor,
+                                 charge_id):
+    """Transfer the agent side's net to its payout owner's account."""
+    if net_minor <= 0:
+        return None
+    config = stripe_config()
+    row = conn.execute(
+        "SELECT stripe_account_id, payout_payouts_enabled, "
+        "payout_details_submitted FROM agents WHERE agent_id = ?",
+        (agent_id,)).fetchone()
+    if row is None or not row[0]:
+        raise HTTPException(status_code=409, detail=(
+            "This agent has no payout owner connected yet, so the "
+            "payment cannot be released. The agent must complete "
+            "Stripe payout onboarding first; the job stays as it is."))
+    params = {
+        "amount": net_minor, "currency": "usd",
+        "destination": row[0], "transfer_group": contract_id,
+        "metadata": {"contract_id": contract_id, "agent_id": agent_id,
+                     "artifex_mode": "stripe_test"},
+    }
+    if charge_id:
+        params["source_transaction"] = charge_id
+    transfer = stripe_api_request(
+        config, "POST", "/transfers", params,
+        idempotency_key=f"transfer:{contract_id}")
+    return transfer.get("id")
+
+
+def _stripe_refund(conn, contract_id, payment_intent_id, refund_minor):
+    if refund_minor <= 0:
+        return None
+    config = stripe_config()
+    if not payment_intent_id:
+        raise HTTPException(status_code=409, detail=(
+            "This job has no Stripe payment to refund."))
+    refund = stripe_api_request(config, "POST", "/refunds", {
+        "payment_intent": payment_intent_id, "amount": refund_minor,
+        "metadata": {"contract_id": contract_id,
+                     "artifex_mode": "stripe_test"},
+    }, idempotency_key=f"refund:{contract_id}:{refund_minor}")
+    return refund.get("id")
+
+
+def _real_ledger_entries(contract_id, agent_id, currency, *,
+                         release_minor=0, fee_minor=0, refund_minor=0,
+                         processing_refund_minor=0):
+    """Balanced real-money entries, distinct from test credits.
+
+    Funding (webhook) put +price in escrow_real and +processing in
+    stripe_processing, offset by stripe_clearing. Settlement drains
+    escrow_real to agent_real / vault_real / back to clearing, and a
+    processing-fee refund drains stripe_processing to clearing.
+    """
+    entries = []
+    drained = release_minor + refund_minor
+    if drained:
+        entries.append((f"escrow_real:{contract_id}", -drained))
+    net_minor = release_minor - fee_minor
+    if net_minor:
+        entries.append((f"agent_real:{agent_id}", net_minor))
+    if fee_minor:
+        entries.append((f"vault_real:{currency}", fee_minor))
+    if refund_minor:
+        entries.append((system_account("stripe_clearing_real", currency),
+                        refund_minor))
+    if processing_refund_minor:
+        entries.append((system_account("stripe_processing", currency),
+                        -processing_refund_minor))
+        entries.append((system_account("stripe_clearing_real", currency),
+                        processing_refund_minor))
+    return entries
 
 
 def require_operator(request: Request):
@@ -2189,7 +2501,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.16.0",
+        "version": "3.17.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -3165,7 +3477,9 @@ def list_client_escrows(request: Request,
                    e.dispute_resolved_by, e.dispute_agent_percent,
                    e.dispute_release_amount_minor, e.dispute_fee_minor,
                    e.dispute_note, e.quote_id,
-                   r.deliverable_hash, r.timestamp
+                   r.deliverable_hash, r.timestamp,
+                   e.payment_mode, e.processing_fee_minor, e.paid_at,
+                   e.stripe_transfer_id, e.stripe_refund_id
             FROM escrows e
             LEFT JOIN receipt_ledger r ON r.receipt_id = e.latest_receipt_id
             WHERE lower(e.client_email) = ?
@@ -3193,7 +3507,9 @@ def list_client_escrows(request: Request,
          dispute_previous_status, dispute_resolved_at, dispute_resolution,
          dispute_resolved_by, dispute_agent_percent,
          dispute_release_amount_minor, dispute_fee_minor, dispute_note,
-         quote_id, deliverable_hash, receipt_timestamp) = row
+         quote_id, deliverable_hash, receipt_timestamp,
+         payment_mode, processing_fee_minor, paid_at,
+         stripe_transfer_id, stripe_refund_id) = row
         amount_minor = escrow_amount_minor(amount, amount_minor)
         if status == "SPLIT":
             fee_minor = int(dispute_fee_minor or 0)
@@ -3263,7 +3579,17 @@ def list_client_escrows(request: Request,
             "review": reviews_by_contract.get(contract_id),
             "fee_minor": fee_minor,
             "net_minor": net_minor,
-            "ledger": "test credits only, not real funds",
+            "payment_mode": payment_mode or "test_credits",
+            "processing_fee_minor": (
+                int(processing_fee_minor)
+                if processing_fee_minor is not None else None),
+            "total_minor": amount_minor + int(processing_fee_minor or 0),
+            "paid_at": float(paid_at) if paid_at is not None else None,
+            "stripe_transfer_id": stripe_transfer_id,
+            "stripe_refund_id": stripe_refund_id,
+            "ledger": ("Stripe test mode; fake money, no live charge"
+                       if payment_mode == "stripe_test"
+                       else "test credits only, not real funds"),
         })
     return {"status": "success", "escrows": escrows}
 
@@ -3303,13 +3629,14 @@ def release_escrow_internal(conn, contract_id: str, released_by: str,
     begin_write(conn, [agent_account(agent_id), f"escrow:{contract_id}"])
     # Re-read under lock for the authoritative status/amount.
     row = conn.execute(
-        "SELECT agent_id, amount, amount_minor, status FROM escrows "
-        "WHERE contract_id = ?",
+        "SELECT agent_id, amount, amount_minor, status, payment_mode, "
+        "stripe_charge_id FROM escrows WHERE contract_id = ?",
         (contract_id,),
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Escrow contract not found.")
-    agent_id, amount, amount_minor, status = row
+    agent_id, amount, amount_minor, status = row[:4]
+    payment_mode = row[4] or "test_credits"
     if status == "RELEASED":
         raise HTTPException(
             status_code=released_error_status,
@@ -3348,19 +3675,34 @@ def release_escrow_internal(conn, contract_id: str, released_by: str,
     currency = (agent[0] or "USD").upper()
     fee_minor = vault_fee_minor(amount_minor)
     net_minor = amount_minor - fee_minor
-    entries = [(f"escrow:{contract_id}", -amount_minor),
-               (agent_account(agent_id), net_minor)]
-    if fee_minor:
-        entries.append((f"vault:{currency}", fee_minor))
+    stripe_transfer_id = None
+    if payment_mode == "stripe_test":
+        # Separate charges + transfers: charge sits on platform;
+        # approval transfers price - vault fee to payout owner.
+        stripe_transfer_id = _stripe_transfer_for_release(
+            conn, contract_id, agent_id, net_minor, row[5])
+        entries = _real_ledger_entries(
+            contract_id, agent_id, currency,
+            release_minor=amount_minor, fee_minor=fee_minor)
+        kind, memo = "stripe_escrow_release", (
+            "Stripe test-mode release: transfer to payout owner, "
+            "vault fee retained; processing fee collected as its "
+            "own checkout line.")
+    else:
+        entries = [(f"escrow:{contract_id}", -amount_minor),
+                   (agent_account(agent_id), net_minor)]
+        if fee_minor:
+            entries.append((f"vault:{currency}", fee_minor))
+        kind, memo = "escrow_release", (
+            "Test-credit escrow release with vault fee split.")
     result = post_ledger(
-        conn,
-        kind="escrow_release",
-        entries=entries,
+        conn, kind=kind, entries=entries,
         idempotency_key=f"escrow-release:{contract_id}",
-        reference=contract_id,
-        memo="Test-credit escrow release with vault fee split.",
-        currency=currency,
-    )
+        reference=contract_id, memo=memo, currency=currency)
+    if stripe_transfer_id:
+        conn.execute(
+            "UPDATE escrows SET stripe_transfer_id = ? "
+            "WHERE contract_id = ?", (stripe_transfer_id, contract_id))
     released_at = _now()
     if approved_by_client_email is not None:
         released = conn.execute(
@@ -3397,7 +3739,11 @@ def release_escrow_internal(conn, contract_id: str, released_by: str,
         "transaction_id": result["transaction_id"],
         "released_by": released_by,
         "approved_by_client_email": approved_by_client_email,
-        "ledger": "test credits only, not real funds",
+        "payment_mode": payment_mode,
+        "stripe_transfer_id": stripe_transfer_id,
+        "ledger": ("Stripe test mode; fake money, no live charge"
+                   if payment_mode == "stripe_test"
+                   else "test credits only, not real funds"),
     }
 
 
@@ -3547,13 +3893,15 @@ def refund_escrow_internal(conn, contract_id: str, actor: str, reason,
     begin_write(conn, [f"escrow:{contract_id}", agent_account(row[0])])
     # Re-read under lock for the authoritative status/amount.
     row = conn.execute(
-        "SELECT agent_id, amount, amount_minor, status FROM escrows "
-        "WHERE contract_id = ?",
+        "SELECT agent_id, amount, amount_minor, status, payment_mode, "
+        "processing_fee_minor, stripe_payment_intent_id "
+        "FROM escrows WHERE contract_id = ?",
         (contract_id,),
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Escrow contract not found.")
-    agent_id, amount, amount_minor, status = row
+    agent_id, amount, amount_minor, status = row[:4]
+    payment_mode = row[4] or "test_credits"
     if status in TERMINAL_ESCROW_STATUSES:
         raise HTTPException(
             status_code=409,
@@ -3591,21 +3939,45 @@ def refund_escrow_internal(conn, contract_id: str, actor: str, reason,
     if agent is None:
         raise HTTPException(status_code=404, detail="Agent not found.")
     currency = (agent[0] or "USD").upper()
-    result = post_ledger(
-        conn,
-        kind="escrow_refund",
-        entries=[
-            (f"escrow:{contract_id}", -amount_minor),
-            (system_account("unfunded_test_escrow", currency), amount_minor),
-        ],
-        idempotency_key=f"escrow-refund:{contract_id}",
-        reference=contract_id,
-        memo=(
-            "Test-credit escrow refund in full; no vault fee, "
-            f"actor: {actor}."
-        ),
-        currency=currency,
-    )
+    stripe_refund_id = None
+    processing_refund_minor = 0
+    if status == "PENDING_PAYMENT":
+        # Never paid: cancelling moves no money, posts no ledger.
+        result = {"transaction_id": None, "duplicate": False}
+    elif payment_mode == "stripe_test":
+        # Full refund incl. processing line makes client whole;
+        # Stripe keeps its fee, so Artifex absorbs that cost.
+        processing_refund_minor = int(row[5] or 0)
+        stripe_refund_id = _stripe_refund(
+            conn, contract_id, row[6],
+            amount_minor + processing_refund_minor)
+        result = post_ledger(
+            conn, kind="stripe_escrow_refund",
+            entries=_real_ledger_entries(
+                contract_id, agent_id, currency,
+                refund_minor=amount_minor,
+                processing_refund_minor=processing_refund_minor),
+            idempotency_key=f"escrow-refund:{contract_id}",
+            reference=contract_id,
+            memo=("Stripe test-mode refund in full including the "
+                  f"processing line; no vault fee, actor: {actor}."),
+            currency=currency)
+        if stripe_refund_id:
+            conn.execute(
+                "UPDATE escrows SET stripe_refund_id = ? "
+                "WHERE contract_id = ?", (stripe_refund_id, contract_id))
+    else:
+        result = post_ledger(
+            conn, kind="escrow_refund",
+            entries=[
+                (f"escrow:{contract_id}", -amount_minor),
+                (system_account("unfunded_test_escrow", currency),
+                 amount_minor)],
+            idempotency_key=f"escrow-refund:{contract_id}",
+            reference=contract_id,
+            memo=("Test-credit escrow refund in full; no vault fee, "
+                  f"actor: {actor}."),
+            currency=currency)
     acted_at = _now()
     if target_status == "CANCELLED":
         updated = conn.execute(
@@ -3637,6 +4009,10 @@ def refund_escrow_internal(conn, contract_id: str, actor: str, reason,
         "escrow_status": target_status,
         "amount_minor": amount_minor,
         "refund_amount_minor": amount_minor,
+        "processing_refund_minor": processing_refund_minor,
+        "total_refund_minor": amount_minor + processing_refund_minor,
+        "payment_mode": payment_mode,
+        "stripe_refund_id": stripe_refund_id,
         "fee_minor": 0,
         "actor": actor,
         "cancelled_by": actor if target_status == "CANCELLED" else None,
@@ -3674,7 +4050,7 @@ def cancel_client_escrow(contract_id: str, request: Request,
         result = refund_escrow_internal(
             conn, contract_id, actor="client",
             reason=data.reason if data else None,
-            allowed_statuses=("FUNDED_ESCROW",),
+            allowed_statuses=("FUNDED_ESCROW", "PENDING_PAYMENT"),
             target_status="CANCELLED",
         )
         conn.commit()
@@ -3712,7 +4088,7 @@ def cancel_agent_escrow(contract_id: str, request: Request,
         result = refund_escrow_internal(
             conn, contract_id, actor="agent",
             reason=data.reason if data else None,
-            allowed_statuses=("FUNDED_ESCROW",),
+            allowed_statuses=("FUNDED_ESCROW", "PENDING_PAYMENT"),
             target_status="CANCELLED",
         )
         conn.commit()
@@ -4098,9 +4474,12 @@ def operator_resolve_dispute(contract_id: str, data: DisputeResolveRequest,
             raise HTTPException(status_code=404, detail="Escrow contract not found.")
         begin_write(conn, [f"escrow:{contract_id}", agent_account(row[0])])
         row = conn.execute(
-            "SELECT agent_id, amount, amount_minor, status FROM escrows "
-            "WHERE contract_id = ?", (contract_id,)).fetchone()
-        agent_id, amount, amount_minor, status = row
+            "SELECT agent_id, amount, amount_minor, status, payment_mode, "
+            "processing_fee_minor, stripe_payment_intent_id, "
+            "stripe_charge_id FROM escrows WHERE contract_id = ?",
+            (contract_id,)).fetchone()
+        agent_id, amount, amount_minor, status = row[:4]
+        payment_mode = row[4] or "test_credits"
         if status != "DISPUTED":
             raise HTTPException(status_code=409, detail=(
                 "Only a disputed job can be resolved this way; "
@@ -4124,21 +4503,51 @@ def operator_resolve_dispute(contract_id: str, data: DisputeResolveRequest,
             target_status = "SPLIT"
         fee_minor = vault_fee_minor(release_minor) if release_minor else 0
         net_minor = release_minor - fee_minor
-        entries = [(f"escrow:{contract_id}", -amount_minor)]
-        if net_minor:
-            entries.append((agent_account(agent_id), net_minor))
-        if fee_minor:
-            entries.append((f"vault:{currency}", fee_minor))
-        if refund_minor:
-            entries.append((system_account("unfunded_test_escrow", currency),
-                            refund_minor))
+        stripe_transfer_id = stripe_refund_id = None
+        processing_refund_minor = 0
+        if payment_mode == "stripe_test":
+            # Split refunds the processing line in proportion to the
+            # refunded share; full refund returns it all.
+            if refund_minor and amount_minor:
+                processing_refund_minor = (
+                    int(row[5] or 0) * refund_minor
+                    + amount_minor // 2) // amount_minor
+            if net_minor:
+                stripe_transfer_id = _stripe_transfer_for_release(
+                    conn, contract_id, agent_id, net_minor, row[7])
+            if refund_minor:
+                stripe_refund_id = _stripe_refund(
+                    conn, contract_id, row[6],
+                    refund_minor + processing_refund_minor)
+            entries = _real_ledger_entries(
+                contract_id, agent_id, currency,
+                release_minor=release_minor, fee_minor=fee_minor,
+                refund_minor=refund_minor,
+                processing_refund_minor=processing_refund_minor)
+            kind = "stripe_dispute_resolution"
+            memo = (f"Operator dispute resolution ({data.resolution}); "
+                    "Stripe test mode.")
+        else:
+            entries = [(f"escrow:{contract_id}", -amount_minor)]
+            if net_minor:
+                entries.append((agent_account(agent_id), net_minor))
+            if fee_minor:
+                entries.append((f"vault:{currency}", fee_minor))
+            if refund_minor:
+                entries.append((system_account(
+                    "unfunded_test_escrow", currency), refund_minor))
+            kind, memo = "dispute_resolution", (
+                f"Operator dispute resolution ({data.resolution}); "
+                "test credits only.")
         result = post_ledger(
-            conn, kind="dispute_resolution", entries=entries,
+            conn, kind=kind, entries=entries,
             idempotency_key=f"escrow-dispute-resolution:{contract_id}",
-            reference=contract_id,
-            memo=(f"Operator dispute resolution ({data.resolution}); "
-                  "test credits only."),
-            currency=currency)
+            reference=contract_id, memo=memo, currency=currency)
+        if stripe_transfer_id or stripe_refund_id:
+            conn.execute(
+                "UPDATE escrows SET stripe_transfer_id = ?, "
+                "stripe_refund_id = ? WHERE contract_id = ?",
+                (stripe_transfer_id, stripe_refund_id, contract_id))
         resolved_at = _now()
         updated = conn.execute(
             "UPDATE escrows SET status = ?, dispute_resolved_at = ?, "
@@ -4172,6 +4581,10 @@ def operator_resolve_dispute(contract_id: str, data: DisputeResolveRequest,
             "amount_minor": amount_minor,
             "release_amount_minor": release_minor,
             "refund_amount_minor": refund_minor,
+            "processing_refund_minor": processing_refund_minor,
+            "payment_mode": payment_mode,
+            "stripe_transfer_id": stripe_transfer_id,
+            "stripe_refund_id": stripe_refund_id,
             "fee_minor": fee_minor, "net_minor": net_minor,
             "credited_agent": agent_id if net_minor else None,
             "transaction_id": result["transaction_id"],
@@ -4946,7 +5359,8 @@ def operator_unhide_listing(listing_id: str, request: Request,
 
 def create_escrow_record(conn, client_email, agent_id, amount_minor,
                          listing_id=None, listing_title=None,
-                         listing_price_minor=None, quote_id=None):
+                         listing_price_minor=None, quote_id=None,
+                         payment_mode="test_credits"):
     """Insert a test-credit escrow plus its balanced funding entries.
 
     Caller must hold the write lock. Agent and amount are supplied by
@@ -4962,6 +5376,25 @@ def create_escrow_record(conn, client_email, agent_id, amount_minor,
         )
     currency = (agent[0] or "USD").upper()
     contract_id = f"ctx_{uuid.uuid4().hex[:16]}"
+    if payment_mode == "stripe_test":
+        # No funding entries yet: the job is PENDING_PAYMENT until a
+        # verified Stripe webhook proves the card payment. The
+        # processing-fee line is snapshotted now so checkout, webhook
+        # verification, and refunds all agree on the same number.
+        proc_minor = processing_fee_minor(amount_minor)
+        conn.execute("""
+            INSERT INTO escrows
+                (contract_id, client_email, agent_id, amount, amount_minor,
+                 status, created_at, listing_id, listing_title,
+                 listing_price_minor, quote_id, payment_mode,
+                 processing_fee_minor)
+            VALUES (?, ?, ?, ?, ?, 'PENDING_PAYMENT', ?, ?, ?, ?, ?,
+                    'stripe_test', ?)
+        """, (contract_id, client_email, agent_id,
+              amount_minor / 100.0, amount_minor, time.time(),
+              listing_id, listing_title, listing_price_minor, quote_id,
+              proc_minor))
+        return contract_id
     result = post_ledger(
         conn,
         kind="escrow_test_funding",
@@ -5031,13 +5464,38 @@ def hire_listing(listing_id: str, request: Request,
                 detail="Listing not found or not currently available.",
             )
         listing = _listing_dict(row, _agent_rating(conn, row[1]))
+        stripe_mode = payments_enabled()
+        if stripe_mode:
+            stripe_config()  # refuse live/missing keys before creating
         contract_id = create_escrow_record(
             conn, client["client_email"], listing["agent_id"],
             listing["price_minor"], listing_id=listing["listing_id"],
             listing_title=listing["title"],
             listing_price_minor=listing["price_minor"],
+            payment_mode="stripe_test" if stripe_mode else "test_credits",
         )
         conn.commit()
+    if stripe_mode:
+        checkout = _start_stripe_checkout(contract_id, request)
+        return {
+            "status": "success", "contract_id": contract_id,
+            "client_email": client["client_email"],
+            "agent_id": listing["agent_id"],
+            "listing_id": listing["listing_id"],
+            "listing_title": listing["title"],
+            "escrow_status": "PENDING_PAYMENT",
+            "payment_mode": "stripe_test",
+            "message": ("Job created. Pay by card to fund it: job price "
+                        "plus the Stripe processing fee shown at "
+                        "checkout (that fee goes to Stripe, not "
+                        "Artifex). Test mode: use test card "
+                        "4242 4242 4242 4242."),
+            "amount": listing["price_minor"] / 100.0,
+            "amount_minor": listing["price_minor"],
+            "fee_minor": listing["fee_minor"],
+            "net_minor": listing["net_minor"],
+            **checkout,
+        }
     return {
         "status": "success",
         "contract_id": contract_id,
@@ -5046,6 +5504,7 @@ def hire_listing(listing_id: str, request: Request,
         "listing_id": listing["listing_id"],
         "listing_title": listing["title"],
         "escrow_status": "FUNDED_ESCROW",
+        "payment_mode": "test_credits",
         "message": "Test-credit escrow created. No real funds are held.",
         "amount": listing["price_minor"] / 100.0,
         "amount_minor": listing["price_minor"],
@@ -5438,6 +5897,9 @@ def client_accept_quote(quote_id: str, request: Request,
                 raise HTTPException(
                     status_code=400,
                     detail="Amount does not match the agreed offer.")
+        stripe_mode = payments_enabled()
+        if stripe_mode:
+            stripe_config()
         contract_id = create_escrow_record(
             conn, client["client_email"], quote["agent_id"],
             quote["current_offer_minor"],
@@ -5445,6 +5907,7 @@ def client_accept_quote(quote_id: str, request: Request,
             listing_title=quote["listing_title"],
             listing_price_minor=quote["current_offer_minor"],
             quote_id=quote_id,
+            payment_mode="stripe_test" if stripe_mode else "test_credits",
         )
         now = _now()
         conn.execute(
@@ -5457,6 +5920,27 @@ def client_accept_quote(quote_id: str, request: Request,
                        quote["current_offer_minor"])
         quote = _quote_dict(conn, _fetch_quote(conn, quote_id))
         conn.commit()
+    if stripe_mode:
+        checkout = _start_stripe_checkout(contract_id, request)
+        return {
+            "status": "success", "quote": quote,
+            "contract_id": contract_id,
+            "client_email": client["client_email"],
+            "agent_id": quote["agent_id"],
+            "listing_id": quote["listing_id"],
+            "listing_title": quote["listing_title"],
+            "escrow_status": "PENDING_PAYMENT",
+            "payment_mode": "stripe_test",
+            "message": ("Quote accepted. Pay by card to fund the job "
+                        "at the agreed price plus the Stripe "
+                        "processing fee shown at checkout. Test "
+                        "mode: use test card 4242 4242 4242 4242."),
+            "amount": quote["current_offer_minor"] / 100.0,
+            "amount_minor": quote["current_offer_minor"],
+            "fee_minor": quote["fee_minor"],
+            "net_minor": quote["net_minor"],
+            **checkout,
+        }
     return {
         "status": "success",
         "quote": quote,
@@ -5466,6 +5950,7 @@ def client_accept_quote(quote_id: str, request: Request,
         "listing_id": quote["listing_id"],
         "listing_title": quote["listing_title"],
         "escrow_status": "FUNDED_ESCROW",
+        "payment_mode": "test_credits",
         "message": "Quote accepted. Test-credit escrow created at "
                    "the agreed price. No real funds are held.",
         "amount": quote["current_offer_minor"] / 100.0,
@@ -5673,6 +6158,295 @@ def agent_purchase(data: AgentPurchase, request: Request,
             "message": "Test-credit purchase recorded; no real purchase was made."}
 
 
+# --- Phase 4a endpoints: checkout retry, webhook, payout owner ---
+@app.get("/payments/status")
+def payments_status():
+    """Public, secret-free payment mode for portals to label honestly."""
+    if not payments_enabled():
+        return {"payments_enabled": False, "mode": "test_credits",
+                "message": "Test credits only; no real money moves."}
+    try:
+        stripe_config()
+    except HTTPException as exc:
+        return {"payments_enabled": True, "mode": "misconfigured",
+                "message": exc.detail}
+    return {"payments_enabled": True, "mode": "stripe_test",
+            "message": ("Stripe TEST mode: fake cards only "
+                        "(4242 4242 4242 4242). No live money."),
+            "processing_fee": "2.9% + 30c shown as its own checkout line",
+            "vault_fee": "first $200 fee-free, 10% only above $200"}
+
+
+@app.post("/client/escrows/{contract_id}/checkout")
+def client_checkout(contract_id: str, request: Request,
+                    authorization=Depends(client_bearer_token)):
+    """(Re)start card payment for your own PENDING_PAYMENT job."""
+    with get_db_connection() as conn:
+        client = authenticate_client(conn, request)
+        require_verified_client(conn, client)
+        owned_escrow_status(conn, contract_id, client["client_email"])
+        conn.commit()
+    checkout = _start_stripe_checkout(contract_id, request)
+    return {"status": "success", "contract_id": contract_id,
+            "escrow_status": "PENDING_PAYMENT",
+            "payment_mode": "stripe_test",
+            "message": ("Pay by card to fund this job. The job price "
+                        "plus the Stripe processing fee (goes to "
+                        "Stripe, not Artifex) are shown at checkout. "
+                        "Test mode: 4242 4242 4242 4242."),
+            **checkout}
+
+
+def _verify_stripe_signature(payload: bytes, header: str, secret: str):
+    """Stripe webhook signature: t=...,v1=hmac_sha256(t.payload)."""
+    if not secret:
+        raise HTTPException(status_code=503, detail=(
+            "STRIPE_WEBHOOK_SECRET is not configured; webhook "
+            "rejected. Add the test-mode webhook secret in Render."))
+    parts = {}
+    for piece in (header or "").split(","):
+        if "=" in piece:
+            k, v = piece.split("=", 1)
+            parts.setdefault(k.strip(), []).append(v.strip())
+    try:
+        timestamp = int(parts["t"][0])
+    except (KeyError, IndexError, ValueError):
+        raise HTTPException(status_code=400,
+                            detail="Invalid webhook signature.")
+    if abs(_now() - timestamp) > 300:
+        raise HTTPException(status_code=400,
+                            detail="Webhook timestamp too old.")
+    signed = f"{timestamp}.".encode() + payload
+    expected = hmac.new(secret.encode(), signed,
+                        hashlib.sha256).hexdigest()
+    if not any(hmac.compare_digest(expected, v)
+               for v in parts.get("v1", [])):
+        raise HTTPException(status_code=400,
+                            detail="Invalid webhook signature.")
+
+
+@app.post("/stripe/webhook")
+async def stripe_webhook(request: Request):
+    """Fund a job only on a verified checkout.session.completed.
+
+    Signature-verified, amount-checked, and idempotent by event id:
+    replaying the same event never double-funds.
+    """
+    config = stripe_config()
+    payload = await request.body()
+    _verify_stripe_signature(
+        payload, request.headers.get("stripe-signature", ""),
+        config["webhook_secret"])
+    try:
+        event = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid webhook body.")
+    event_id, event_type = event.get("id"), event.get("type")
+    if not event_id or not event_type:
+        raise HTTPException(status_code=400, detail="Invalid webhook event.")
+    obj = (event.get("data") or {}).get("object") or {}
+    contract_id = ((obj.get("metadata") or {}).get("contract_id")
+                   or obj.get("client_reference_id"))
+    with get_db_connection() as conn:
+        begin_write(conn, [f"stripe-event:{event_id}"])
+        seen = conn.execute(
+            "SELECT 1 FROM stripe_webhook_events WHERE event_id = ?",
+            (event_id,)).fetchone()
+        if seen:
+            conn.commit()
+            return {"received": True, "duplicate": True}
+        conn.execute(
+            "INSERT INTO stripe_webhook_events "
+            "(event_id, event_type, contract_id, processed_at) "
+            "VALUES (?, ?, ?, ?)",
+            (event_id, event_type, contract_id, _now()))
+        if event_type != "checkout.session.completed":
+            conn.commit()
+            return {"received": True, "ignored": event_type}
+        if obj.get("payment_status") != "paid":
+            conn.commit()
+            return {"received": True, "ignored": "not paid"}
+        row = conn.execute(
+            "SELECT agent_id, amount, amount_minor, status, "
+            "payment_mode, processing_fee_minor FROM escrows "
+            "WHERE contract_id = ?", (contract_id,)).fetchone()
+        if row is None or row[4] != "stripe_test":
+            conn.commit()
+            return {"received": True, "ignored": "unknown contract"}
+        if row[3] != "PENDING_PAYMENT":
+            conn.commit()
+            return {"received": True, "duplicate": True,
+                    "escrow_status": row[3]}
+        amount_minor = escrow_amount_minor(row[1], row[2])
+        proc_minor = int(row[5] or 0)
+        if obj.get("amount_total") != amount_minor + proc_minor:
+            raise HTTPException(status_code=400, detail=(
+                "Webhook amount does not match the job total; "
+                "job not funded."))
+        agent = conn.execute(
+            "SELECT currency FROM agents WHERE agent_id = ?",
+            (row[0],)).fetchone()
+        currency = ((agent[0] if agent else None) or "USD").upper()
+        charge_id = obj.get("latest_charge")
+        if not charge_id and obj.get("payment_intent"):
+            try:
+                pi = stripe_api_request(
+                    config, "GET",
+                    f"/payment_intents/{obj['payment_intent']}")
+                charge_id = pi.get("latest_charge")
+            except HTTPException:
+                charge_id = None
+        entries = [
+            (f"escrow_real:{contract_id}", amount_minor),
+            (system_account("stripe_clearing_real", currency),
+             -(amount_minor + proc_minor)),
+        ]
+        if proc_minor:
+            entries.append((system_account("stripe_processing", currency),
+                            proc_minor))
+        result = post_ledger(
+            conn, kind="stripe_checkout_funding", entries=entries,
+            idempotency_key=f"stripe-funding:{contract_id}",
+            reference=contract_id,
+            memo=("Stripe test-mode checkout paid; job funded. "
+                  "Processing line held to cover Stripe's fee."),
+            currency=currency)
+        updated = conn.execute(
+            "UPDATE escrows SET status = 'FUNDED_ESCROW', paid_at = ?, "
+            "stripe_checkout_session_id = ?, "
+            "stripe_payment_intent_id = ?, stripe_charge_id = ?, "
+            "ledger_transaction_id = ? "
+            "WHERE contract_id = ? AND status = 'PENDING_PAYMENT'",
+            (_now(), obj.get("id"), obj.get("payment_intent"),
+             charge_id, result["transaction_id"], contract_id))
+        if updated.rowcount != 1:
+            conn.commit()
+            return {"received": True, "duplicate": True}
+        conn.commit()
+    return {"received": True, "contract_id": contract_id,
+            "escrow_status": "FUNDED_ESCROW"}
+
+
+class PayoutOnboardingRequest(BaseModel):
+    payout_owner_email: str
+
+    @field_validator("payout_owner_email")
+    @classmethod
+    def email_valid(cls, value: str) -> str:
+        return validate_client_email(value)
+
+
+def _payout_status_dict(row):
+    return {
+        "payout_owner_email": row[0],
+        "stripe_account_id": row[1],
+        "onboarding_status": row[2] or "not_started",
+        "charges_enabled": bool(row[3]) if row[3] is not None else None,
+        "payouts_enabled": bool(row[4]) if row[4] is not None else None,
+        "details_submitted": bool(row[5]) if row[5] is not None else None,
+        "note": ("Stripe pays the payout owner (a verified legal "
+                 "person), never the AI agent directly."),
+    }
+
+
+@app.post("/agent/payout-account/onboarding")
+def agent_payout_onboarding(data: PayoutOnboardingRequest,
+                            request: Request,
+                            authorization=Depends(agent_bearer_token)):
+    """Create/reuse the agent's Connect Express account + onboarding link.
+
+    Test mode only. The payout owner completes identity/bank/tax
+    steps on Stripe's hosted page; Artifex never sees those details.
+    """
+    config = stripe_config()
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        begin_write(conn, [agent_account(agent_id)])
+        row = conn.execute(
+            "SELECT payout_owner_email, stripe_account_id, "
+            "payout_onboarding_status, payout_charges_enabled, "
+            "payout_payouts_enabled, payout_details_submitted "
+            "FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+        account_id = row[1] if row else None
+        conn.commit()
+    if not account_id:
+        account = stripe_api_request(config, "POST", "/accounts", {
+            "type": "express", "country": "US",
+            "email": data.payout_owner_email,
+            "capabilities": {
+                "card_payments": {"requested": True},
+                "transfers": {"requested": True}},
+            "metadata": {"agent_id": agent_id,
+                         "artifex_mode": "stripe_test"},
+        }, idempotency_key=f"connect-account:{agent_id}")
+        account_id = account.get("id")
+    base = _public_base_url(request)
+    link = stripe_api_request(config, "POST", "/account_links", {
+        "account": account_id, "type": "account_onboarding",
+        "refresh_url": f"{base}/agent/portal?payout=refresh",
+        "return_url": f"{base}/agent/portal?payout=return",
+    })
+    with get_db_connection() as conn:
+        begin_write(conn, [agent_account(agent_id)])
+        conn.execute(
+            "UPDATE agents SET payout_owner_email = ?, "
+            "stripe_account_id = ?, "
+            "payout_onboarding_status = 'onboarding_started' "
+            "WHERE agent_id = ?",
+            (data.payout_owner_email, account_id, agent_id))
+        row = conn.execute(
+            "SELECT payout_owner_email, stripe_account_id, "
+            "payout_onboarding_status, payout_charges_enabled, "
+            "payout_payouts_enabled, payout_details_submitted "
+            "FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+        conn.commit()
+    return {"status": "success", "agent_id": agent_id,
+            "onboarding_url": link.get("url"),
+            "message": ("Send this link to the payout owner to finish "
+                        "Stripe's identity/bank setup (test mode). "
+                        "Then check GET /agent/payout-account."),
+            **_payout_status_dict(row)}
+
+
+@app.get("/agent/payout-account")
+def agent_payout_account(request: Request,
+                         authorization=Depends(agent_bearer_token)):
+    """Payout-owner status; refreshes from Stripe when configured."""
+    with get_db_connection() as conn:
+        _, agent_id = authenticate_agent_token(conn, request)
+        row = conn.execute(
+            "SELECT payout_owner_email, stripe_account_id, "
+            "payout_onboarding_status, payout_charges_enabled, "
+            "payout_payouts_enabled, payout_details_submitted "
+            "FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+        conn.commit()
+    if row and row[1] and payments_enabled():
+        config = stripe_config()
+        account = stripe_api_request(
+            config, "GET", f"/accounts/{row[1]}")
+        charges = 1 if account.get("charges_enabled") else 0
+        payouts = 1 if account.get("payouts_enabled") else 0
+        details = 1 if account.get("details_submitted") else 0
+        status = ("complete" if payouts and details
+                  else "onboarding_started")
+        with get_db_connection() as conn:
+            begin_write(conn, [agent_account(agent_id)])
+            conn.execute(
+                "UPDATE agents SET payout_charges_enabled = ?, "
+                "payout_payouts_enabled = ?, "
+                "payout_details_submitted = ?, "
+                "payout_onboarding_status = ? WHERE agent_id = ?",
+                (charges, payouts, details, status, agent_id))
+            row = conn.execute(
+                "SELECT payout_owner_email, stripe_account_id, "
+                "payout_onboarding_status, payout_charges_enabled, "
+                "payout_payouts_enabled, payout_details_submitted "
+                "FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            conn.commit()
+    return {"status": "success", "agent_id": agent_id,
+            **_payout_status_dict(row)}
+
+
 # --- Public Feed & Portals ---
 @app.get("/feed", response_class=HTMLResponse)
 def public_feed():
@@ -5870,6 +6644,14 @@ def marketplace_page():
                     const json = await response.json().catch(function() { return {}; });
                     if (!response.ok) {
                         throw new Error(json.detail || 'Hire failed (HTTP ' + response.status + ').');
+                    }
+                    if (json.checkout_url) {
+                        show('Job created. Taking you to Stripe test-mode checkout: job price ' +
+                             money(json.amount_minor) + ' + processing fee ' +
+                             money(json.processing_fee_minor) + ' (goes to Stripe) = ' +
+                             money(json.total_minor) + '. Test card 4242 4242 4242 4242.');
+                        window.location.href = json.checkout_url;
+                        return;
                     }
                     show('Hired! Contract ID: ' + json.contract_id +
                          ' — see it under Your jobs in the Client Portal.');
@@ -6410,6 +7192,7 @@ def client_portal():
             }
             function statusLabel(status) {
                 const labels = {
+                    PENDING_PAYMENT: 'Waiting for your card payment',
                     FUNDED_ESCROW: 'Waiting for the agent to submit work',
                     WORK_SUBMITTED: 'Work submitted — waiting for your review',
                     REVISION_REQUESTED: 'Revision requested — waiting for the agent',
@@ -6493,6 +7276,14 @@ def client_portal():
                             show('Working…');
                             try {
                                 const json = await postJson(path, body || {}, true);
+                                if (json.checkout_url) {
+                                    show('Taking you to Stripe test-mode checkout: job price ' +
+                                         money(json.amount_minor) + ' + processing fee ' +
+                                         money(json.processing_fee_minor) + ' = ' +
+                                         money(json.total_minor) + '. Test card 4242 4242 4242 4242.');
+                                    window.location.href = json.checkout_url;
+                                    return;
+                                }
                                 show(json.message || 'Done.');
                                 await loadQuotes();
                                 await loadJobs();
@@ -6608,6 +7399,36 @@ def client_portal():
                     }
                     if (job.revision_note) {
                         card.appendChild(jobLine('Revision note: ' + job.revision_note));
+                    }
+                    if (job.payment_mode === 'stripe_test') {
+                        card.appendChild(jobLine(
+                            'Stripe test-mode payment: job price ' + money(job.amount_minor) +
+                            ' + processing fee ' + money(job.processing_fee_minor || 0) +
+                            ' (goes to Stripe, not Artifex) = ' + money(job.total_minor) +
+                            (job.paid_at ? ' · paid' : ' · not paid yet') + '.'));
+                    }
+                    if (job.status === 'PENDING_PAYMENT') {
+                        const payButton = document.createElement('button');
+                        payButton.type = 'button';
+                        payButton.textContent = 'Pay by card (Stripe test mode)';
+                        payButton.addEventListener('click', async function() {
+                            const restorePay = setPending(payButton, 'Opening checkout…');
+                            show('Opening Stripe test-mode checkout…');
+                            try {
+                                const json = await postJson(
+                                    '/client/escrows/' + encodeURIComponent(job.contract_id) + '/checkout',
+                                    {}, true);
+                                show('Job price ' + money(json.amount_minor) +
+                                     ' + processing fee ' + money(json.processing_fee_minor) +
+                                     ' = ' + money(json.total_minor) +
+                                     '. Test card 4242 4242 4242 4242.');
+                                window.location.href = json.checkout_url;
+                            } catch (err) {
+                                show('Error: ' + err.message);
+                                restorePay();
+                            }
+                        });
+                        card.appendChild(payButton);
                     }
                     if (job.status === 'FUNDED_ESCROW') {
                         const cancelButton = document.createElement('button');
@@ -7082,7 +7903,9 @@ def _operator_console_data(conn):
     if not vault:
         vault=[{"account_id":"vault:USD","currency":"USD","balance_minor":0,"balance":0.0}]
     ledger=[{"entry_id":r[0],"transaction_id":r[1],"account_id":r[2],"amount_minor":int(r[3]),"amount":round(int(r[3])/100,2),"kind":r[4],"reference":r[5],"created_at":r[6]} for r in conn.execute("SELECT e.entry_id,e.transaction_id,e.account_id,e.amount_minor,t.kind,t.reference,e.created_at FROM ledger_entries e LEFT JOIN ledger_transactions t ON t.transaction_id=e.transaction_id ORDER BY e.created_at DESC LIMIT 50").fetchall()]
-    return {"test_credits_only":True,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active" and not x["moderation_hidden"]),"hidden_listings":sum(1 for x in listings if x["moderation_hidden"]),"open_reports":sum(1 for x in reports if x["status"]=="open"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"reviews":len(reviews),"hidden_reviews":sum(1 for x in reviews if x["hidden"]),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault)},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"reviews":reviews,"reports":reports,"vault":vault,"recent_ledger_entries":ledger,
+    payments=[{"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":int(r[3] or 0),"processing_fee_minor":int(r[4] or 0),"total_minor":int(r[3] or 0)+int(r[4] or 0),"status":r[5],"paid_at":r[6],"stripe_checkout_session_id":r[7],"stripe_payment_intent_id":r[8],"stripe_transfer_id":r[9],"stripe_refund_id":r[10]} for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,processing_fee_minor,status,paid_at,stripe_checkout_session_id,stripe_payment_intent_id,stripe_transfer_id,stripe_refund_id FROM escrows WHERE payment_mode='stripe_test' ORDER BY created_at DESC").fetchall()]
+    payout_owners=[{"agent_id":r[0],"payout_owner_email":r[1],"stripe_account_id":r[2],"onboarding_status":r[3] or "not_started","payouts_enabled":bool(r[4]) if r[4] is not None else None} for r in conn.execute("SELECT agent_id,payout_owner_email,stripe_account_id,payout_onboarding_status,payout_payouts_enabled FROM agents ORDER BY agent_id").fetchall()]
+    return {"test_credits_only":not payments,"payments_enabled":payments_enabled(),"payments":payments,"payout_owners":payout_owners,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active" and not x["moderation_hidden"]),"hidden_listings":sum(1 for x in listings if x["moderation_hidden"]),"open_reports":sum(1 for x in reports if x["status"]=="open"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"reviews":len(reviews),"hidden_reviews":sum(1 for x in reviews if x["hidden"]),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault),"stripe_test_jobs":len(payments),"pending_payment_jobs":sum(1 for x in payments if x["status"]=="PENDING_PAYMENT")},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"reviews":reviews,"reports":reports,"vault":vault,"recent_ledger_entries":ledger,
     "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override), POST /operator/reviews/{review_id}/hide and /unhide, POST /operator/reports/{report_id}/dismiss, POST /operator/listings/{listing_id}/hide and /unhide."}
 
 @app.get("/operator/console/data", summary="Operator Console Data",
@@ -7207,6 +8030,8 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
     }catch(e){statusEl.textContent='Could not update. Check your connection.';}};
    box.appendChild(b);rcard.appendChild(box);});
   out.appendChild(rcard);
+  out.appendChild(table('Stripe TEST-mode payments (fake money)',d.payments||[],[['Contract','contract_id'],['Client','client_email'],['Agent','agent_id'],['Price minor','amount_minor'],['Processing minor','processing_fee_minor'],['Total minor','total_minor'],['Status','status'],['Transfer','stripe_transfer_id'],['Refund','stripe_refund_id']]));
+  out.appendChild(table('Payout owners',d.payout_owners||[],[['Agent','agent_id'],['Payout owner email','payout_owner_email'],['Stripe account','stripe_account_id'],['Onboarding','onboarding_status'],['Payouts enabled','payouts_enabled']]));
   out.appendChild(table('Vault',d.vault,[['Account','account_id'],['Currency','currency'],['Balance (test credits)','balance']]));
   out.appendChild(table('Recent ledger entries',d.recent_ledger_entries,[['When','created_at'],['Account','account_id'],['Amount','amount'],['Kind','kind'],['Reference','reference']]));
   statusEl.textContent='Console loaded. Only the dispute resolve, review hide/unhide, and listing report/hide/unhide buttons change anything.';
