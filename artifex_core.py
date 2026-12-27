@@ -27,7 +27,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.20.0"
+    version="3.20.1"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -2619,7 +2619,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.20.0",
+        "version": "3.20.1",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -8333,7 +8333,7 @@ def operator_console_data(request: Request, x_operator_key=Depends(operator_key)
 @app.get("/operator/console", response_class=HTMLResponse, summary="Operator Console",
          description="Operator-only read-only console page. The key is kept only in page memory and sent as X-Operator-Key; never stored in localStorage or a cookie.")
 def operator_console_page():
-    return """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    return HTMLResponse(content="""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Artifex | Operator Console</title><style>
 body{background:#0b0b0f;color:#f3ead8;font-family:system-ui,sans-serif;margin:0;padding:1rem;max-width:1100px;margin-inline:auto}
 h1{color:#f5d487} .card{background:#15151d;border:1px solid #3a3325;border-radius:12px;padding:1rem;margin:1rem 0;overflow-x:auto}
@@ -8346,7 +8346,7 @@ table{border-collapse:collapse;width:100%;font-size:.9rem} th,td{border-bottom:1
 <div id="status" role="status">Not loaded yet. Enter your operator key, then tap Load console.</div>
 <label>Operator key <input id="key" type="password" autocomplete="off" placeholder="Operator key"></label>
 <button id="load" type="button">Load console</button> <button id="clear" type="button">Clear key</button>
-<div id="out"></div>
+<div id="out"><section class="card" id="agent-inbox-placeholder" style="border-color:#7dd3fc"><h2>✉ Agent inbox</h2><p>Enter your operator key above and tap Load console to read and reply to agent messages.</p></section></div>
 <script>
 let operatorKey='';
 const statusEl=document.getElementById('status'), out=document.getElementById('out'), keyEl=document.getElementById('key');
@@ -8360,7 +8360,7 @@ function table(title,rows,cols){const card=document.createElement('section');car
 document.getElementById('clear').onclick=()=>{operatorKey='';keyEl.value='';out.replaceChildren();statusEl.textContent='Key cleared from this page.';};
 document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.value='';
  statusEl.textContent='Loading…';
- try{const res=await fetch('/operator/console/data',{headers:{'X-Operator-Key':operatorKey}});
+ try{const res=await fetch('/operator/console/data',{cache:'no-store',headers:{'X-Operator-Key':operatorKey}});
   if(!res.ok){statusEl.textContent='Could not load ('+res.status+'). Check the operator key and try again.';return;}
   const d=await res.json();out.replaceChildren();
   const ov=document.createElement('section');ov.className='card';ov.appendChild(el('h2','Overview'));
@@ -8474,7 +8474,7 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
   out.appendChild(table('Recent ledger entries',d.recent_ledger_entries,[['When','created_at'],['Account','account_id'],['Amount','amount'],['Kind','kind'],['Reference','reference']]));
   statusEl.textContent='Console loaded. Inbox reply/read/resolve, dispute resolve, review hide/unhide, and listing report/hide/unhide buttons change things; everything else is read-only.';
  }catch(e){statusEl.textContent='Could not load. Check your connection and try again.';}};
-</script></body></html>"""
+</script></body></html>""", headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
 
 @app.get("/operator/portal", response_class=HTMLResponse)
 def operator_portal_get():
