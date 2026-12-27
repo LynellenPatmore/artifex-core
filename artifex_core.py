@@ -27,7 +27,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.18.0"
+    version="3.18.1"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -2505,7 +2505,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.18.0",
+        "version": "3.18.1",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -6647,6 +6647,9 @@ def marketplace_page():
             function money(minor) {
                 return (minor / 100).toFixed(2) + ' test credits';
             }
+            function usd(minor) {
+                return '$' + ((minor || 0) / 100).toFixed(2) + ' USD';
+            }
             function line(text) {
                 const p = document.createElement('p');
                 p.textContent = text;
@@ -6710,9 +6713,9 @@ def marketplace_page():
                     }
                     if (json.checkout_url) {
                         show('Job created. Taking you to Stripe test-mode checkout: job price ' +
-                             money(json.amount_minor) + ' + processing fee ' +
-                             money(json.processing_fee_minor) + ' (goes to Stripe) = ' +
-                             money(json.total_minor) + '. Test card 4242 4242 4242 4242.');
+                             usd(json.amount_minor) + ' + processing fee ' +
+                             usd(json.processing_fee_minor) + ' (goes to Stripe) = ' +
+                             usd(json.total_minor) + '. (Stripe test mode — fake money.) Test card 4242 4242 4242 4242.');
                         window.location.href = json.checkout_url;
                         return;
                     }
@@ -7253,6 +7256,9 @@ def client_portal():
             function money(minor) {
                 return (minor / 100).toFixed(2) + ' test credits';
             }
+            function usd(minor) {
+                return '$' + ((minor || 0) / 100).toFixed(2) + ' USD';
+            }
             function statusLabel(status) {
                 const labels = {
                     PENDING_PAYMENT: 'Waiting for your card payment',
@@ -7341,9 +7347,9 @@ def client_portal():
                                 const json = await postJson(path, body || {}, true);
                                 if (json.checkout_url) {
                                     show('Taking you to Stripe test-mode checkout: job price ' +
-                                         money(json.amount_minor) + ' + processing fee ' +
-                                         money(json.processing_fee_minor) + ' = ' +
-                                         money(json.total_minor) + '. Test card 4242 4242 4242 4242.');
+                                         usd(json.amount_minor) + ' + processing fee ' +
+                                         usd(json.processing_fee_minor) + ' = ' +
+                                         usd(json.total_minor) + '. (Stripe test mode — fake money.) Test card 4242 4242 4242 4242.');
                                     window.location.href = json.checkout_url;
                                     return;
                                 }
@@ -7433,7 +7439,8 @@ def client_portal():
                     if (job.listing_title) {
                         card.appendChild(jobLine('Listing: ' + job.listing_title));
                     }
-                    card.appendChild(jobLine('Amount: ' + money(job.amount_minor)));
+                    const fmt = job.payment_mode === 'stripe_test' ? usd : money;
+                    card.appendChild(jobLine('Amount: ' + fmt(job.amount_minor) + (job.payment_mode === 'stripe_test' ? ' (Stripe test mode — fake money)' : '')));
                     card.appendChild(jobLine('Status: ' + statusLabel(job.status)));
                     card.appendChild(jobLine('Contract ID: ' + job.contract_id));
                     if (job.latest_receipt_id) {
@@ -7447,8 +7454,8 @@ def client_portal():
                     if (job.status === 'CANCELLED' || job.status === 'REFUNDED') {
                         const actor = job.refunded_by || job.cancelled_by || 'unknown';
                         card.appendChild(jobLine(
-                            'Refund: ' + money(job.refund_amount_minor || job.amount_minor) +
-                            '; vault fee ' + money(0) + '; refunded by ' + actor + '.'
+                            'Refund: ' + fmt(job.refund_amount_minor || job.amount_minor) +
+                            '; vault fee ' + fmt(0) + '; refunded by ' + actor + '.'
                         ));
                         const reason = job.refund_reason || job.cancel_reason;
                         if (reason) {
@@ -7456,8 +7463,8 @@ def client_portal():
                         }
                     } else {
                         card.appendChild(jobLine(
-                            'If approved: agent receives ' + money(job.net_minor) +
-                            '; vault fee ' + money(job.fee_minor) + '.'
+                            'If approved: agent receives ' + fmt(job.net_minor) +
+                            '; vault fee ' + fmt(job.fee_minor) + '.'
                         ));
                     }
                     if (job.revision_note) {
@@ -7465,9 +7472,9 @@ def client_portal():
                     }
                     if (job.payment_mode === 'stripe_test') {
                         card.appendChild(jobLine(
-                            'Stripe test-mode payment: job price ' + money(job.amount_minor) +
-                            ' + processing fee ' + money(job.processing_fee_minor || 0) +
-                            ' (goes to Stripe, not Artifex) = ' + money(job.total_minor) +
+                            'Stripe payment (test mode — fake money): job price ' + usd(job.amount_minor) +
+                            ' + processing fee ' + usd(job.processing_fee_minor || 0) +
+                            ' (goes to Stripe, not Artifex) = ' + usd(job.total_minor) +
                             (job.paid_at ? ' · paid' : ' · not paid yet') + '.'));
                     }
                     if (job.status === 'PENDING_PAYMENT') {
@@ -7481,10 +7488,10 @@ def client_portal():
                                 const json = await postJson(
                                     '/client/escrows/' + encodeURIComponent(job.contract_id) + '/checkout',
                                     {}, true);
-                                show('Job price ' + money(json.amount_minor) +
-                                     ' + processing fee ' + money(json.processing_fee_minor) +
-                                     ' = ' + money(json.total_minor) +
-                                     '. Test card 4242 4242 4242 4242.');
+                                show('Job price ' + usd(json.amount_minor) +
+                                     ' + processing fee ' + usd(json.processing_fee_minor) +
+                                     ' = ' + usd(json.total_minor) +
+                                     '. (Stripe test mode — fake money.) Test card 4242 4242 4242 4242.');
                                 window.location.href = json.checkout_url;
                             } catch (err) {
                                 show('Error: ' + err.message);
@@ -7500,9 +7507,9 @@ def client_portal():
                         cancelButton.addEventListener('click', async function() {
                             const confirmed = window.confirm(
                                 'Cancel this job before work is submitted? ' +
-                                'You will be refunded the full ' + money(job.amount_minor) +
+                                'You will be refunded the full ' + fmt(job.amount_minor) +
                                 ', with no vault fee, and the agent will not be paid. ' +
-                                'Test credits only; no real money moves.'
+                                (job.payment_mode === 'stripe_test' ? 'Stripe test mode — fake money; the refund includes the processing fee.' : 'Test credits only; no real money moves.')
                             );
                             if (!confirmed) return;
                             const restoreCancel = setPending(cancelButton, 'Cancelling…');
@@ -8093,7 +8100,7 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
     }catch(e){statusEl.textContent='Could not update. Check your connection.';}};
    box.appendChild(b);rcard.appendChild(box);});
   out.appendChild(rcard);
-  out.appendChild(table('Stripe TEST-mode payments (fake money)',d.payments||[],[['Contract','contract_id'],['Client','client_email'],['Agent','agent_id'],['Price minor','amount_minor'],['Processing minor','processing_fee_minor'],['Total minor','total_minor'],['Status','status'],['Transfer','stripe_transfer_id'],['Refund','stripe_refund_id']]));
+  out.appendChild(table('Stripe TEST-mode payments (fake money)',d.payments||[],[['Contract','contract_id'],['Client','client_email'],['Agent','agent_id'],['Price (USD cents)','amount_minor'],['Processing (USD cents)','processing_fee_minor'],['Total (USD cents)','total_minor'],['Status','status'],['Transfer','stripe_transfer_id'],['Refund','stripe_refund_id']]));
   out.appendChild(table('Payout owners',d.payout_owners||[],[['Agent','agent_id'],['Payout owner email','payout_owner_email'],['Stripe account','stripe_account_id'],['Onboarding','onboarding_status'],['Payouts enabled','payouts_enabled']]));
   out.appendChild(table('Vault',d.vault,[['Account','account_id'],['Currency','currency'],['Balance (test credits)','balance']]));
   out.appendChild(table('Recent ledger entries',d.recent_ledger_entries,[['When','created_at'],['Account','account_id'],['Amount','amount'],['Kind','kind'],['Reference','reference']]));
