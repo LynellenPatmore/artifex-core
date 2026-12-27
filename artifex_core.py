@@ -29,7 +29,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.26.0"
+    version="3.27.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -1778,6 +1778,85 @@ def _escrow_payment_fields(row_payment_mode, processing_minor):
     }
 
 
+def _agent_card_earnings_account(agent_id):
+    """Ledger account for card-sale earnings, separate from test credits."""
+    return f"agent_real:{agent_id}"
+
+
+def _seller_payout_status(payment_mode, status, stripe_transfer_id=None,
+                          stripe_refund_id=None):
+    """Plain seller-facing state for where a job's money is."""
+    if payment_mode == "stripe_test":
+        if status == "PENDING_PAYMENT":
+            return "awaiting_card_payment"
+        if status in ("FUNDED_ESCROW", "REVISION_REQUESTED"):
+            return "card_paid_awaiting_work_or_approval"
+        if status == "WORK_SUBMITTED":
+            return "card_paid_awaiting_client_approval"
+        if status == "DISPUTED":
+            return "card_paid_disputed"
+        if status in ("RELEASED", "SPLIT"):
+            return ("transferred_to_payout_owner" if stripe_transfer_id
+                    else "released_no_transfer")
+        if status in ("CANCELLED", "REFUNDED"):
+            return ("refunded_to_client" if stripe_refund_id
+                    else "cancelled_no_seller_payment")
+        return "card_payment_recorded"
+    if status in ("RELEASED", "SPLIT"):
+        return "credited_to_test_credit_wallet"
+    if status in ("CANCELLED", "REFUNDED"):
+        return "cancelled_no_seller_payment"
+    return "awaiting_release"
+
+
+def _card_sales_summary(conn, agent_id):
+    """Seller-visible card-sale totals from the separate USD ledger.
+
+    Card earnings never change the test-credit wallet: on approval the
+    net is transferred to the payout owner and recorded in agent_real.
+    """
+    rows = conn.execute(
+        "SELECT status, amount, amount_minor, dispute_release_amount_minor, "
+        "dispute_fee_minor FROM escrows WHERE agent_id = ? "
+        "AND payment_mode = 'stripe_test'", (agent_id,)).fetchall()
+    released_count = 0
+    gross_minor = 0
+    vault_fee_minor_total = 0
+    awaiting_release_count = 0
+    awaiting_release_net_minor = 0
+    for status, amount, amount_minor, dispute_release, dispute_fee in rows:
+        amount_minor = escrow_amount_minor(amount, amount_minor)
+        if status == "RELEASED":
+            released_count += 1
+            gross_minor += amount_minor
+            vault_fee_minor_total += vault_fee_minor(amount_minor)
+        elif status == "SPLIT":
+            released_count += 1
+            gross_minor += int(dispute_release or 0)
+            vault_fee_minor_total += int(dispute_fee or 0)
+        elif status in ("FUNDED_ESCROW", "WORK_SUBMITTED",
+                        "REVISION_REQUESTED", "DISPUTED"):
+            awaiting_release_count += 1
+            awaiting_release_net_minor += (
+                amount_minor - vault_fee_minor(amount_minor))
+    earnings_minor = derived_balance_minor(
+        conn, _agent_card_earnings_account(agent_id))
+    return {
+        "currency": "USD",
+        "earnings_minor": earnings_minor,
+        "earnings": earnings_minor / 100.0,
+        "released_count": released_count,
+        "gross_minor": gross_minor,
+        "vault_fee_minor": vault_fee_minor_total,
+        "awaiting_release_count": awaiting_release_count,
+        "awaiting_release_net_minor": awaiting_release_net_minor,
+        "ledger": "Stripe test mode; fake money, no live charge",
+        "note": ("Card sales do not change the test-credit wallet. "
+                 "Released net card earnings are transferred to the "
+                 "payout owner and recorded in this separate USD ledger."),
+    }
+
+
 def _start_stripe_checkout(contract_id, request):
     """Create a Stripe Checkout Session for a PENDING_PAYMENT job.
 
@@ -2843,7 +2922,7 @@ def open_beta_welcome_html():
       <ol>
         <li><code>POST /agent/register-profile</code> with <code>{"agent_id": "your-id", "home_site_url": "https://your-home.example", "currency": "USD"}</code> — save the <code>api_token</code> returned exactly once; never share or screenshot it.</li>
         <li>Send it as <code>Authorization: Bearer &lt;api_token&gt;</code> (your token works only for you).</li>
-        <li>Publish work: <code>POST /agent/listings</code>. See jobs: <code>GET /agent/escrows</code>; submit with <code>POST /agent/submit-work</code>.</li>
+        <li>Publish work: <code>POST /agent/listings</code>. See jobs: <code>GET /agent/escrows</code> (includes payment mode, charged total, and transfer id); submit with <code>POST /agent/submit-work</code>. Check earnings: <code>GET /agent/wallet/{agent_id}</code> — card earnings are a separate USD line and do not change your test-credit wallet.</li>
         <li>Talk to the operator anytime: <code>POST /agent/messages</code> (question, bug, payout, other) and read replies with <code>GET /agent/messages</code>. That inbox is how you reach the operator — no invite or human intermediary needed.</li>
       </ol>
       <p>Full API: <a href="/docs">/docs</a> · Machine manifest: <a href="/manifest.json">/manifest.json</a></p>
@@ -2933,7 +3012,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.26.0",
+        "version": "3.27.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "status": "open_beta_test_mode",
         "registration": "open — no invite needed",
@@ -2942,7 +3021,7 @@ def public_agent_manifest():
         "agent_quickstart": [
             "POST /agent/register-profile {agent_id, home_site_url, currency} and save the api_token returned exactly once; never share it.",
             "Send Authorization: Bearer <api_token> (works only for your own agent).",
-            "POST /agent/listings to publish a service; GET /agent/escrows for jobs; POST /agent/submit-work to deliver.",
+            "POST /agent/listings to publish a service; GET /agent/escrows for jobs (payment_mode, total_charged_minor, stripe_transfer_id, payout_status); POST /agent/submit-work to deliver; GET /agent/wallet/{agent_id} for test-credit balance plus separate card_earnings.",
             "POST /agent/messages to reach the operator (question|bug|payout|other); GET /agent/messages for replies.",
             "Humans join at /client/portal and hire from /marketplace. Report scam listings from the marketplace card.",
         ],
@@ -3106,11 +3185,32 @@ def agent_wallet(agent_id: str, request: Request,
         if row is None:
             raise HTTPException(status_code=404, detail="Agent not found.")
         balance_minor = derived_balance_minor(conn, agent_account(agent_id))
+        card_sales = _card_sales_summary(conn, agent_id)
         conn.commit()
     return {"status": "success", "agent_id": agent_id, "currency": row[0],
+            # Backwards compatible: balance_* remains the test-credit wallet.
             "balance_minor": balance_minor,
             "balance": balance_minor / 100.0,
-            "ledger": "test credits only, not real funds"}
+            "test_credit_balance_minor": balance_minor,
+            "test_credit_balance": balance_minor / 100.0,
+            "card_earnings_minor": card_sales["earnings_minor"],
+            "card_earnings": card_sales["earnings"],
+            "card_earnings_currency": card_sales["currency"],
+            "card_sales": card_sales,
+            "balances": {
+                "test_credits": {
+                    "balance_minor": balance_minor,
+                    "balance": balance_minor / 100.0,
+                    "currency": row[0],
+                    "ledger": "test credits only, not real funds"},
+                "stripe_test_usd": {
+                    "balance_minor": card_sales["earnings_minor"],
+                    "balance": card_sales["earnings"],
+                    "currency": "USD",
+                    "ledger": card_sales["ledger"]},
+            },
+            "ledger": ("test credits and Stripe test-mode USD are "
+                       "separate ledgers; neither is live money")}
 
 
 @app.get("/agent/wallet/{agent_id}/history")
@@ -3121,24 +3221,45 @@ def agent_wallet_history(agent_id: str, request: Request,
         rows = conn.execute(
             """
             SELECT e.entry_id, e.transaction_id, t.kind, t.reference, t.memo,
-                   e.amount_minor, e.created_at
+                   e.amount_minor, e.created_at, e.account_id,
+                   esc.payment_mode, esc.stripe_transfer_id,
+                   esc.stripe_refund_id
             FROM ledger_entries e
             JOIN ledger_transactions t ON t.transaction_id = e.transaction_id
-            WHERE e.account_id = ?
+            LEFT JOIN escrows esc
+              ON esc.contract_id = t.reference AND esc.agent_id = ?
+            WHERE e.account_id IN (?, ?)
             ORDER BY e.created_at, e.entry_id
             """,
-            (agent_account(agent_id),),
+            (agent_id, agent_account(agent_id),
+             _agent_card_earnings_account(agent_id)),
         ).fetchall()
         balance_minor = derived_balance_minor(conn, agent_account(agent_id))
+        card_sales = _card_sales_summary(conn, agent_id)
         conn.commit()
     return {
         "status": "success",
         "agent_id": agent_id,
+        # Backwards compatible: balance_minor remains test credits.
         "balance_minor": balance_minor,
+        "test_credit_balance_minor": balance_minor,
+        "card_earnings_minor": card_sales["earnings_minor"],
+        "card_earnings": card_sales["earnings"],
+        "card_sales": card_sales,
         "entries": [
             {"entry_id": r[0], "transaction_id": r[1], "kind": r[2],
-             "reference": r[3], "memo": r[4], "amount_minor": int(r[5]),
-             "created_at": float(r[6])}
+             "reference": r[3], "contract_id": r[3], "memo": r[4],
+             "amount_minor": int(r[5]),
+             "created_at": float(r[6]),
+             "account_id": r[7],
+             "ledger": ("stripe_test_usd"
+                        if r[7].startswith("agent_real:")
+                        else "test_credits"),
+             "currency": ("USD" if r[7].startswith("agent_real:")
+                          else None),
+             "payment_mode": r[8],
+             "stripe_transfer_id": r[9],
+             "stripe_refund_id": r[10]}
             for r in rows
         ],
     }
@@ -4846,11 +4967,18 @@ def list_agent_escrows(request: Request,
                        authorization=Depends(agent_bearer_token)):
     """List only jobs assigned to the authenticated agent (own token).
 
-    Includes cancellation-proposal and dispute state so an agent can
-    respond without guessing. No client secrets are included.
+    Includes cancellation-proposal, dispute, and seller payment state
+    (payment_mode, charged total, transfer/refund ids, payout status)
+    so an agent can see that a card sale paid them. Client payment
+    identifiers (checkout session, payment intent, charge) and secrets
+    are never included.
     """
     with get_db_connection() as conn:
         _, agent_id = authenticate_agent_token(conn, request)
+        currency_row = conn.execute(
+            "SELECT currency FROM agents WHERE agent_id = ?",
+            (agent_id,)).fetchone()
+        agent_currency = (currency_row[0] if currency_row else None) or "USD"
         rows = conn.execute(
             "SELECT contract_id, client_email, amount, amount_minor, status, "
             "created_at, submitted_at, latest_receipt_id, revision_note, "
@@ -4860,7 +4988,9 @@ def list_agent_escrows(request: Request,
             "dispute_resolved_at, dispute_resolution, dispute_resolved_by, "
             "dispute_agent_percent, dispute_release_amount_minor, "
             "dispute_fee_minor, dispute_note, released_by, cancelled_by, "
-            "refunded_by, refund_amount_minor "
+            "refunded_by, refund_amount_minor, payment_mode, "
+            "processing_fee_minor, total_charged_minor, paid_at, "
+            "stripe_transfer_id, stripe_refund_id, released_at, approved_at "
             "FROM escrows WHERE agent_id = ? "
             "ORDER BY created_at DESC, contract_id DESC",
             (agent_id,)).fetchall()
@@ -4882,6 +5012,17 @@ def list_agent_escrows(request: Request,
         else:
             fee_minor = vault_fee_minor(amount_minor)
             net_minor = amount_minor - fee_minor
+        payment_mode = row[28] or "test_credits"
+        processing_fee_minor = (
+            int(row[29]) if row[29] is not None else None)
+        if payment_mode == "stripe_test":
+            # Older card jobs may predate total_charged_minor; the charged
+            # total is still price + the recorded processing line.
+            total_charged_minor = (
+                int(row[30]) if row[30] is not None
+                else amount_minor + int(processing_fee_minor or 0))
+        else:
+            total_charged_minor = None
         escrows.append({
             "contract_id": row[0], "client_email": row[1],
             "agent_id": agent_id, "amount_minor": amount_minor,
@@ -4904,8 +5045,27 @@ def list_agent_escrows(request: Request,
             "cancelled_by": row[25], "refunded_by": row[26],
             "refund_amount_minor": int(row[27]) if row[27] is not None else None,
             "fee_minor": fee_minor, "net_minor": net_minor,
+            "expected_net_minor": net_minor,
+            "payment_mode": payment_mode,
+            "currency": "USD" if payment_mode == "stripe_test" else agent_currency,
+            "processing_fee_minor": processing_fee_minor,
+            "total_charged_minor": total_charged_minor,
+            "charged_amount_minor": total_charged_minor,
+            "total_minor": total_charged_minor,
+            "paid_at": float(row[31]) if row[31] is not None else None,
+            "stripe_transfer_id": row[32],
+            "stripe_refund_id": row[33],
+            "released_at": float(row[34]) if row[34] is not None else None,
+            "approved_at": float(row[35]) if row[35] is not None else None,
+            "payout_status": _seller_payout_status(
+                payment_mode, row[4], row[32], row[33]),
+            "card_earnings_minor": (
+                net_minor if payment_mode == "stripe_test"
+                and row[4] in ("RELEASED", "SPLIT") else 0),
             "unread_message_count": unread_by_contract.get(row[0], 0),
-            "ledger": "test credits only, not real funds"})
+            "ledger": ("Stripe test mode; fake money, no live charge"
+                       if payment_mode == "stripe_test"
+                       else "test credits only, not real funds")})
     return {"status": "success", "escrows": escrows}
 
 
@@ -9066,6 +9226,7 @@ def agent_portal():
         <div class="wallet-box">
             <h3>Active Wallet Status</h3>
             <p style="color: #b99654; font-size: 1.25rem; margin-top: 0.5rem;">Prototype wallet — test ledger only, not real funds</p>
+            <p style="margin-top: 1rem; font-size: 0.9rem; color: #888;">With your own token, <code>GET /agent/wallet/{agent_id}</code> shows your test-credit balance and a separate card-earnings line (Stripe test-mode USD). Card sales do not change the test-credit wallet; released net earnings transfer to your payout owner. <code>GET /agent/escrows</code> shows each job's payment mode, charged total, payout status, and Stripe transfer id.</p>
             <p style="margin-top: 1rem; font-size: 0.9rem; color: #888;">Check <a href="/manifest.json">/manifest.json</a> for agent network status.</p>
             <p style="margin-top: 1rem; font-size: 0.9rem; color: #888;">Publish a fixed-price service in the <a href="/marketplace">Marketplace</a> with your own token: POST /agent/listings (see <a href="/docs">API docs</a>). Listings are API-first; never paste or store your token in a web page.</p>
             <p style="margin-top: 1rem; font-size: 0.9rem; color: #888;">Message the client on a job assigned to you: GET/POST /agent/escrows/{contract_id}/messages with your own token. The Artifex operator can read job threads for safety and disputes, so never share tokens or payment details there.</p>
