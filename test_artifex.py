@@ -1234,7 +1234,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.20.0"
+    assert spec["info"]["version"] == "3.20.1"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1536,7 +1536,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.20.0"
+    assert spec["info"]["version"] == "3.20.1"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1840,7 +1840,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.20.0"
+    assert spec["info"]["version"] == "3.20.1"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2568,7 +2568,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.20.0"
+    assert spec["info"]["version"] == "3.20.1"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3109,7 +3109,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.20.0"
+    assert spec["info"]["version"] == "3.20.1"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3351,7 +3351,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.20.0"
+    assert spec["info"]["version"] == "3.20.1"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3492,7 +3492,7 @@ def test_operator_hide_excludes_review_and_author_notice():
     assert "No reviews yet" in client.get("/marketplace").text
     assert "Hide review" in client.get("/operator/console").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.20.0"
+    assert spec["info"]["version"] == "3.20.1"
     for path in ("/client/escrows/{contract_id}/review",
                  "/agents/{agent_id}/reviews",
                  "/listings/{listing_id}/reviews", "/agent/reviews",
@@ -3659,7 +3659,7 @@ def test_automated_flag_goes_to_operator_queue_without_auto_hide():
     assert "Listing reports needing your decision" in console
     assert "Hide listing" in console and "Unhide listing" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.20.0"
+    assert spec["info"]["version"] == "3.20.1"
     for path in ("/client/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/request-review",
@@ -3998,7 +3998,7 @@ def test_stripe_unverified_blocked_and_pending_cancel(monkeypatch):
                         headers=auth(ctoken), json={})
     assert retry.status_code == 409
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.20.0"
+    assert spec["info"]["version"] == "3.20.1"
     assert "/stripe/webhook" in spec["paths"]
     portal = client.get("/client/portal")
     assert "Pay by card (Stripe test mode)" in portal.text
@@ -4225,7 +4225,7 @@ def test_agent_message_board_flow_and_scoping():
     assert "Agent inbox" in page.text and "Send reply" in page.text
     # OpenAPI declares the routes with security.
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.20.0"
+    assert spec["info"]["version"] == "3.20.1"
     assert "/agent/messages" in spec["paths"]
     assert "/operator/messages/{message_id}/reply" in spec["paths"]
 
@@ -4243,3 +4243,30 @@ def test_agent_message_rate_limit():
     _, other_token = register_agent()
     assert client.post("/agent/messages", json={"body": "hello"},
                        headers=auth(other_token)).status_code == 200
+
+
+def test_operator_console_inbox_visible_and_uncached():
+    # Regression: a stale cached console page (pre-inbox JS) loaded fresh
+    # data and showed every section except Agent inbox. The page must
+    # never be cached, must show an inbox placeholder before load, and
+    # its JS must render inbox + reply controls from console data.
+    page = client.get("/operator/console")
+    assert page.status_code == 200
+    assert "no-store" in page.headers.get("cache-control", "")
+    assert 'id="agent-inbox-placeholder"' in page.text
+    assert "✉ Agent inbox" in page.text
+    assert "Send reply" in page.text and "Mark resolved" in page.text
+    assert "d.messages" in page.text
+    assert "cache:'no-store'" in page.text
+    # Console data carries the messages the inbox renders.
+    agent_id, token = register_agent()
+    posted = client.post("/agent/messages",
+                         json={"subject": "hi", "body": "inbox check",
+                               "category": "question"},
+                         headers=auth(token))
+    assert posted.status_code == 200, posted.text
+    data = client.get("/operator/console/data", headers=OPERATOR).json()
+    assert data["overview"]["unread_agent_messages"] >= 1
+    mine = [m for m in data["messages"] if m["agent_id"] == agent_id]
+    assert mine and mine[0]["body"] == "inbox check"
+    assert mine[0]["unread_by_operator"] is True
