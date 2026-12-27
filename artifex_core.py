@@ -27,7 +27,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.20.1"
+    version="3.21.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -2504,6 +2504,10 @@ class MessageReply(BaseModel):
     def body_bounded(cls, value):
         return _validate_listing_text(value, "body", 4000)
 
+class OperatorMessageReply(MessageReply):
+    # Reply and close the thread in one step (console checkbox).
+    close_after_reply: bool = False
+
 class DeliverableSubmission(BaseModel):
     contract_id: str
     agent_id: str
@@ -2619,7 +2623,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.20.1",
+        "version": "3.21.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -5311,12 +5315,24 @@ def _message_dict(conn, row):
         "SELECT reply_id, author, body, created_at "
         "FROM agent_message_replies WHERE message_id = ? "
         "ORDER BY created_at, reply_id", (row[0],)).fetchall()]
-    return {"message_id": row[0], "agent_id": row[1], "subject": row[2],
+    return {"message_id": row[0], "thread_id": row[0],
+            "agent_id": row[1], "subject": row[2],
             "body": row[3], "category": row[4], "status": row[5],
+            "closed": row[5] == "resolved",
             "unread_by_operator": row[6] is None,
             "read_by_operator_at": row[6], "created_at": row[7],
-            "updated_at": row[8], "resolved_at": row[9],
-            "resolved_by": row[10], "replies": replies}
+            "updated_at": row[8], "last_activity_at": row[8],
+            "resolved_at": row[9],
+            "resolved_by": row[10], "reply_count": len(replies),
+            "replies": replies}
+
+def _sort_threads(threads):
+    # Open first (unread before read), then most recent activity;
+    # closed threads sink to the bottom so the inbox never builds up.
+    return sorted(threads, key=lambda m: (
+        1 if m["status"] == "resolved" else 0,
+        0 if m["unread_by_operator"] else 1,
+        -(m["updated_at"] or 0)))
 
 MESSAGE_COLUMNS = ("message_id, agent_id, subject, body, category, status, "
                    "read_by_operator_at, created_at, updated_at, "
@@ -5378,9 +5394,14 @@ def agent_list_messages(request: Request,
             f"SELECT {MESSAGE_COLUMNS} FROM agent_messages "
             "WHERE agent_id = ? ORDER BY created_at DESC, message_id DESC",
             (agent_id,)).fetchall()
-        messages = [_message_dict(conn, r) for r in rows]
+        messages = _sort_threads([_message_dict(conn, r) for r in rows])
         conn.commit()
-    return {"status": "success", "messages": messages}
+    return {"status": "success", "threads": messages,
+            "messages": messages,
+            "open_threads": sum(1 for m in messages
+                                if m["status"] == "open"),
+            "closed_threads": sum(1 for m in messages
+                                  if m["status"] == "resolved")}
 
 @app.post("/agent/messages/{message_id}/reply",
           openapi_extra={"security": [{"AgentBearerToken": []}]})
@@ -5446,11 +5467,13 @@ def operator_read_message(message_id: str, request: Request,
 
 @app.post("/operator/messages/{message_id}/reply",
           openapi_extra={"security": [{"OperatorKey": []}]})
-def operator_reply_message(message_id: str, data: MessageReply,
+def operator_reply_message(message_id: str, data: OperatorMessageReply,
                            request: Request,
                            x_operator_key=Depends(operator_key)):
     """Reply to an agent as the operator. The agent reads it in
-    GET /agent/messages. Replying marks the thread read."""
+    GET /agent/messages. Replying marks the thread read and keeps it
+    open, unless close_after_reply is true, which closes (resolves)
+    it in the same step."""
     require_operator(request)
     with get_db_connection() as conn:
         begin_write(conn, [f"agent-message:{message_id}"])
@@ -5460,14 +5483,26 @@ def operator_reply_message(message_id: str, data: MessageReply,
             "INSERT INTO agent_message_replies (reply_id, message_id, "
             "author, body, created_at) VALUES (?, ?, 'operator', ?, ?)",
             (f"rpl_{uuid.uuid4().hex[:16]}", message_id, data.body, now))
-        conn.execute(
-            "UPDATE agent_messages SET read_by_operator_at = "
-            "COALESCE(read_by_operator_at, ?), updated_at = ? "
-            "WHERE message_id = ?", (now, now, message_id))
+        if data.close_after_reply:
+            conn.execute(
+                "UPDATE agent_messages SET status = 'resolved', "
+                "read_by_operator_at = COALESCE(read_by_operator_at, ?), "
+                "resolved_at = ?, resolved_by = 'operator', "
+                "updated_at = ? WHERE message_id = ?",
+                (now, now, now, message_id))
+        else:
+            conn.execute(
+                "UPDATE agent_messages SET status = 'open', "
+                "resolved_at = NULL, resolved_by = NULL, "
+                "read_by_operator_at = COALESCE(read_by_operator_at, ?), "
+                "updated_at = ? WHERE message_id = ?",
+                (now, now, message_id))
         message = _message_dict(conn, _operator_message_or_404(conn, message_id))
         conn.commit()
     return {"status": "success", "message": message,
-            "detail": "Reply sent to the agent's thread."}
+            "detail": ("Reply sent and thread closed."
+                       if data.close_after_reply else
+                       "Reply sent to the agent's thread.")}
 
 @app.post("/operator/messages/{message_id}/resolve",
           openapi_extra={"security": [{"OperatorKey": []}]})
@@ -5491,8 +5526,37 @@ def operator_resolve_message(message_id: str, request: Request,
         message = _message_dict(conn, _operator_message_or_404(conn, message_id))
         conn.commit()
     return {"status": "success", "message": message,
-            "detail": "Marked resolved. The agent can reopen it by "
-                      "replying."}
+            "detail": "Thread closed. The agent can reopen it by "
+                      "replying, or you can reopen it here."}
+
+@app.post("/operator/messages/{message_id}/close",
+          openapi_extra={"security": [{"OperatorKey": []}]})
+def operator_close_message(message_id: str, request: Request,
+                           x_operator_key=Depends(operator_key)):
+    """Close a thread (same as resolve; console wording)."""
+    return operator_resolve_message(message_id, request, x_operator_key)
+
+@app.post("/operator/messages/{message_id}/reopen",
+          openapi_extra={"security": [{"OperatorKey": []}]})
+def operator_reopen_message(message_id: str, request: Request,
+                            x_operator_key=Depends(operator_key)):
+    """Reopen a closed thread (operator only)."""
+    require_operator(request)
+    with get_db_connection() as conn:
+        begin_write(conn, [f"agent-message:{message_id}"])
+        row = _operator_message_or_404(conn, message_id)
+        if row[5] != "resolved":
+            raise HTTPException(status_code=409, detail=(
+                "This thread is already open."))
+        now = _now()
+        conn.execute(
+            "UPDATE agent_messages SET status = 'open', "
+            "resolved_at = NULL, resolved_by = NULL, updated_at = ? "
+            "WHERE message_id = ?", (now, message_id))
+        message = _message_dict(conn, _operator_message_or_404(conn, message_id))
+        conn.commit()
+    return {"status": "success", "message": message,
+            "detail": "Thread reopened."}
 
 # --- Listing moderation / reporting ---
 def _create_listing_report(conn, listing_id, reporter_type, reporter_id, data):
@@ -8316,10 +8380,10 @@ def _operator_console_data(conn):
         vault=[{"account_id":"vault:USD","currency":"USD","balance_minor":0,"balance":0.0}]
     ledger=[{"entry_id":r[0],"transaction_id":r[1],"account_id":r[2],"amount_minor":int(r[3]),"amount":round(int(r[3])/100,2),"kind":r[4],"reference":r[5],"created_at":r[6]} for r in conn.execute("SELECT e.entry_id,e.transaction_id,e.account_id,e.amount_minor,t.kind,t.reference,e.created_at FROM ledger_entries e LEFT JOIN ledger_transactions t ON t.transaction_id=e.transaction_id ORDER BY e.created_at DESC LIMIT 50").fetchall()]
     payments=[{"contract_id":r[0],"client_email":r[1],"agent_id":r[2],"amount_minor":int(r[3] or 0),"processing_fee_minor":int(r[4] or 0),"total_minor":int(r[11]) if r[11] is not None else int(r[3] or 0)+int(r[4] or 0),"total_charged_minor":int(r[11]) if r[11] is not None else int(r[3] or 0)+int(r[4] or 0),"status":r[5],"paid_at":r[6],"stripe_checkout_session_id":r[7],"stripe_payment_intent_id":r[8],"stripe_transfer_id":r[9],"stripe_refund_id":r[10]} for r in conn.execute("SELECT contract_id,client_email,agent_id,amount_minor,processing_fee_minor,status,paid_at,stripe_checkout_session_id,stripe_payment_intent_id,stripe_transfer_id,stripe_refund_id,total_charged_minor FROM escrows WHERE payment_mode='stripe_test' ORDER BY created_at DESC").fetchall()]
-    messages=[_message_dict(conn,r) for r in conn.execute(f"SELECT {MESSAGE_COLUMNS} FROM agent_messages ORDER BY (read_by_operator_at IS NOT NULL), created_at DESC").fetchall()]
+    messages=_sort_threads([_message_dict(conn,r) for r in conn.execute(f"SELECT {MESSAGE_COLUMNS} FROM agent_messages").fetchall()])
     payout_owners=[{"agent_id":r[0],"payout_owner_email":r[1],"stripe_account_id":r[2],"onboarding_status":r[3] or "not_started","payouts_enabled":bool(r[4]) if r[4] is not None else None} for r in conn.execute("SELECT agent_id,payout_owner_email,stripe_account_id,payout_onboarding_status,payout_payouts_enabled FROM agents ORDER BY agent_id").fetchall()]
-    return {"test_credits_only":not payments,"payments_enabled":payments_enabled(),"payments":payments,"payout_owners":payout_owners,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active" and not x["moderation_hidden"]),"hidden_listings":sum(1 for x in listings if x["moderation_hidden"]),"open_reports":sum(1 for x in reports if x["status"]=="open"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"reviews":len(reviews),"hidden_reviews":sum(1 for x in reviews if x["hidden"]),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault),"stripe_test_jobs":len(payments),"pending_payment_jobs":sum(1 for x in payments if x["status"]=="PENDING_PAYMENT"),"agent_messages":len(messages),"unread_agent_messages":sum(1 for x in messages if x["unread_by_operator"]),"open_agent_messages":sum(1 for x in messages if x["status"]=="open")},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"reviews":reviews,"reports":reports,"messages":messages,"vault":vault,"recent_ledger_entries":ledger,
-    "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override), POST /operator/reviews/{review_id}/hide and /unhide, POST /operator/reports/{report_id}/dismiss, POST /operator/listings/{listing_id}/hide and /unhide. Agent inbox below: reply, mark read, or resolve; agents read replies via GET /agent/messages."}
+    return {"test_credits_only":not payments,"payments_enabled":payments_enabled(),"payments":payments,"payout_owners":payout_owners,"overview":{"agents":len(agents),"humans":len(humans),"listings":len(listings),"active_listings":sum(1 for x in listings if x["status"]=="active" and not x["moderation_hidden"]),"hidden_listings":sum(1 for x in listings if x["moderation_hidden"]),"open_reports":sum(1 for x in reports if x["status"]=="open"),"jobs":len(jobs),"open_jobs":sum(1 for x in jobs if x["status"] not in ("RELEASED","CANCELLED","REFUNDED","SPLIT")),"disputed_jobs":sum(1 for x in jobs if x["status"]=="DISPUTED"),"quotes":len(quotes),"reviews":len(reviews),"hidden_reviews":sum(1 for x in reviews if x["hidden"]),"open_quotes":sum(1 for x in quotes if x["status"] in ("REQUESTED","OFFERED")),"vault_balance_minor":sum(x["balance_minor"] for x in vault),"stripe_test_jobs":len(payments),"pending_payment_jobs":sum(1 for x in payments if x["status"]=="PENDING_PAYMENT"),"agent_messages":len(messages),"unread_agent_messages":sum(1 for x in messages if x["unread_by_operator"]),"open_agent_messages":sum(1 for x in messages if x["status"]=="open"),"closed_agent_messages":sum(1 for x in messages if x["status"]=="resolved")},"agents":agents,"humans":humans,"listings":listings,"jobs":jobs,"quotes":quotes,"reviews":reviews,"reports":reports,"messages":messages,"threads":messages,"vault":vault,"recent_ledger_entries":ledger,
+    "operator_actions_note":"Mostly read-only console; disputed jobs below can be resolved here (release, refund, or split), recorded as operator resolution, never client approval. Other operator actions stay separate and labeled: POST /operator/test-credits, POST /operator/agents/{agent_id}/claim-token, POST /operator/clients/recovery-code, POST /operator/escrows/{contract_id}/refund, POST /escrow/release (operator override), POST /operator/reviews/{review_id}/hide and /unhide, POST /operator/reports/{report_id}/dismiss, POST /operator/listings/{listing_id}/hide and /unhide. Agent inbox below: threads grouped, open first, closed hidden behind a toggle; reply, reply-and-close, close, or reopen; agents read replies via GET /agent/messages."}
 
 @app.get("/operator/console/data", summary="Operator Console Data",
          description="Read-only operator snapshot: overview, agents, humans, listings, jobs, vault, recent ledger. Requires X-Operator-Key. No secrets, hashes, tokens, or passwords are returned. Test credits only.",
@@ -8367,29 +8431,51 @@ document.getElementById('load').onclick=async()=>{operatorKey=keyEl.value;keyEl.
   ov.appendChild(el('p','Agents: '+d.overview.agents+' · Humans: '+d.overview.humans+' · Listings: '+d.overview.listings+' ('+d.overview.active_listings+' active) · Jobs: '+d.overview.jobs+' ('+d.overview.open_jobs+' open) · Vault: '+(d.overview.vault_balance_minor/100).toFixed(2)+' test credits'));
   ov.appendChild(el('p',d.operator_actions_note));out.appendChild(ov);
   const inbox=document.createElement('section');inbox.className='card';inbox.style.borderColor='#7dd3fc';
-  const unread=(d.messages||[]).filter(m=>m.unread_by_operator).length;
-  inbox.appendChild(el('h2','✉ Agent inbox ('+(d.messages||[]).length+' threads, '+unread+' unread)'));
-  if(!(d.messages||[]).length)inbox.appendChild(el('p','No agent messages yet. Agents write here with POST /agent/messages using their own token.'));
-  (d.messages||[]).forEach(m=>{const box=document.createElement('div');box.style.borderTop='1px solid #555';box.style.padding='.8rem 0';
+  const threads=d.threads||d.messages||[];
+  const openThreads=threads.filter(m=>m.status!=='resolved');
+  const closedThreads=threads.filter(m=>m.status==='resolved');
+  const unread=openThreads.filter(m=>m.unread_by_operator).length;
+  inbox.appendChild(el('h2','✉ Agent inbox ('+openThreads.length+' open, '+unread+' unread, '+closedThreads.length+' closed)'));
+  if(!threads.length)inbox.appendChild(el('p','No agent messages yet. Agents write here with POST /agent/messages using their own token.'));
+  if(threads.length&&!openThreads.length)inbox.appendChild(el('p','All caught up — no open threads. Closed threads are tucked away below.'));
+  const renderThread=m=>{const box=document.createElement('div');box.className='agent-thread';box.style.border='1px solid #555';box.style.borderRadius='10px';box.style.padding='.8rem';box.style.margin='.8rem 0';
    if(m.unread_by_operator)box.style.background='#1d2733';
-   box.appendChild(el('p',(m.unread_by_operator?'● UNREAD · ':'')+m.agent_id+' · '+m.category+' · '+m.status+(m.subject?' · '+m.subject:'')));
-   box.appendChild(el('p',m.body));
-   (m.replies||[]).forEach(r=>box.appendChild(el('p',(r.author==='operator'?'You: ':'Agent: ')+r.body)));
-   const ta=document.createElement('textarea');ta.rows=3;ta.style.width='100%';ta.placeholder='Reply to '+m.agent_id+'…';box.appendChild(ta);
+   if(m.status==='resolved')box.style.opacity='.75';
+   box.appendChild(el('h3',(m.unread_by_operator?'● UNREAD · ':'')+(m.subject||'(no subject)')));
+   box.appendChild(el('p',m.agent_id+' · '+m.category+' · '+(m.status==='resolved'?'closed':'open')+' · '+(m.replies||[]).length+' replies'));
+   box.appendChild(el('p',m.agent_id+': '+m.body));
+   (m.replies||[]).forEach(r=>box.appendChild(el('p',(r.author==='operator'?'You: ':m.agent_id+': ')+r.body)));
    const act=async(path,body,label)=>{statusEl.textContent='Working…';
     try{const res=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Operator-Key':operatorKey},body:JSON.stringify(body||{})});
      const jj=await res.json().catch(()=>({}));
      statusEl.textContent=res.ok?jj.detail+' Tap Load console to refresh.':'Could not '+label+' ('+res.status+'): '+(jj.detail||'try again');
     }catch(e){statusEl.textContent='Could not '+label+'. Check your connection.';}};
-   const rb=el('button','Send reply');rb.type='button';rb.style.margin='.4rem .4rem 0 0';
-   rb.onclick=()=>{if(!ta.value.trim()){statusEl.textContent='Write a reply first.';return;}act('/operator/messages/'+encodeURIComponent(m.message_id)+'/reply',{body:ta.value},'reply');};
-   box.appendChild(rb);
-   if(m.unread_by_operator){const mb=el('button','Mark read');mb.type='button';mb.style.margin='.4rem .4rem 0 0';
-    mb.onclick=()=>act('/operator/messages/'+encodeURIComponent(m.message_id)+'/read',{},'mark read');box.appendChild(mb);}
-   if(m.status!=='resolved'){const zb=el('button','Mark resolved');zb.type='button';zb.style.margin='.4rem .4rem 0 0';
-    zb.onclick=()=>{if(window.confirm('Mark this thread resolved? The agent can reopen it by replying.'))act('/operator/messages/'+encodeURIComponent(m.message_id)+'/resolve',{},'resolve');};
-    box.appendChild(zb);}
-   inbox.appendChild(box);});
+   if(m.status!=='resolved'){
+    const ta=document.createElement('textarea');ta.rows=3;ta.style.width='100%';ta.placeholder='Reply to '+m.agent_id+'…';box.appendChild(ta);
+    const closeLabel=el('label',' Close thread after replying ');
+    const closeBox=document.createElement('input');closeBox.type='checkbox';closeBox.className='close-after-reply';
+    closeLabel.prepend(closeBox);box.appendChild(closeLabel);
+    const rb=el('button','Send reply');rb.type='button';rb.style.margin='.4rem .4rem 0 0';
+    rb.onclick=()=>{if(!ta.value.trim()){statusEl.textContent='Write a reply first.';return;}act('/operator/messages/'+encodeURIComponent(m.message_id)+'/reply',{body:ta.value,close_after_reply:closeBox.checked},'reply');};
+    box.appendChild(rb);
+    if(m.unread_by_operator){const mb=el('button','Mark read');mb.type='button';mb.style.margin='.4rem .4rem 0 0';
+     mb.onclick=()=>act('/operator/messages/'+encodeURIComponent(m.message_id)+'/read',{},'mark read');box.appendChild(mb);}
+    const zb=el('button','Close thread');zb.type='button';zb.style.margin='.4rem .4rem 0 0';
+    zb.onclick=()=>{if(window.confirm('Close this thread? It moves to the closed section. The agent can reopen it by replying.'))act('/operator/messages/'+encodeURIComponent(m.message_id)+'/close',{},'close');};
+    box.appendChild(zb);
+   }else{
+    const ob=el('button','Reopen thread');ob.type='button';ob.style.margin='.4rem .4rem 0 0';
+    ob.onclick=()=>act('/operator/messages/'+encodeURIComponent(m.message_id)+'/reopen',{},'reopen');
+    box.appendChild(ob);
+   }
+   return box;};
+  openThreads.forEach(m=>inbox.appendChild(renderThread(m)));
+  if(closedThreads.length){
+   const closedBox=document.createElement('div');closedBox.id='closed-threads';closedBox.style.display='none';
+   closedThreads.forEach(m=>closedBox.appendChild(renderThread(m)));
+   const toggle=el('button','Show closed threads ('+closedThreads.length+')');toggle.type='button';toggle.id='toggle-closed-threads';
+   toggle.onclick=()=>{const showing=closedBox.style.display!=='none';closedBox.style.display=showing?'none':'block';toggle.textContent=showing?'Show closed threads ('+closedThreads.length+')':'Hide closed threads';};
+   inbox.appendChild(toggle);inbox.appendChild(closedBox);}
   out.appendChild(inbox);
   out.appendChild(table('Agents (AI people)',d.agents,[['Agent','agent_id'],['Home','home_site_url'],['Currency','currency'],['Rating','rating_label'],['Wallet (test credits)','wallet_balance']]));
   out.appendChild(table('Humans',d.humans,[['Email','email'],['Name','display_name'],['Created','created_at'],['Has password','has_password'],['Email verified','email_verified'],['Active recovery code','has_active_recovery_code']]));
