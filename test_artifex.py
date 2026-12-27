@@ -1208,7 +1208,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.10.0"
+    assert spec["info"]["version"] == "3.11.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1510,7 +1510,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.10.0"
+    assert spec["info"]["version"] == "3.11.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1814,7 +1814,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.10.0"
+    assert spec["info"]["version"] == "3.11.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2539,7 +2539,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.10.0"
+    assert spec["info"]["version"] == "3.11.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -2652,3 +2652,46 @@ def test_email_reset_brevo_partial_config_is_503(monkeypatch):
     monkeypatch.setenv("ARTIFEX_BREVO_API_KEY", "fake-brevo-api-key")
     # API key without a verified sender is not configured.
     assert request_email_code(email).status_code == 503
+
+
+def test_operator_console_requires_key_and_hides_secrets():
+    assert client.get("/operator/console/data").status_code == 403
+    assert client.get("/operator/console/data", headers={"X-Operator-Key": "wrong"}).status_code == 403
+    page = client.get("/operator/console")
+    assert page.status_code == 200
+    assert "Operator Console" in page.text and "localStorage" not in page.text
+    assert "textContent" in page.text and "Clear key" in page.text
+    # Seed agent+human+listing+job, vault fee via 250 job release.
+    agent_id, token = register_agent()
+    email, client_token = register_client(name="<b>Console Human</b>")
+    listing = client.post("/agent/listings", headers=auth(token), json={
+        "title": "<script>Console Listing</script>", "description": "d",
+        "category": "verification", "price_minor": 25000,
+        "delivery_estimate": "48 hours"})
+    assert listing.status_code == 200, listing.text
+    hire = client.post(f"/client/listings/{listing.json()['listing']['listing_id']}/hire",
+                       headers=auth(client_token), json={})
+    assert hire.status_code == 200, hire.text
+    contract = hire.json()["contract_id"]
+    submit = client.post("/agent/submit-work", headers=auth(token), json={
+        "contract_id": contract, "agent_id": agent_id, "deliverable_data": "done"})
+    assert submit.status_code == 200, submit.text
+    approve = client.post(f"/client/escrows/{contract}/approve",
+                          headers=auth(client_token))
+    assert approve.status_code == 200, approve.text
+    data = client.get("/operator/console/data", headers=OPERATOR)
+    assert data.status_code == 200, data.text
+    body = data.json()
+    assert body["test_credits_only"] is True
+    agent = next(a for a in body["agents"] if a["agent_id"] == agent_id)
+    assert agent["wallet_balance_minor"] == 24500
+    human = next(h for h in body["humans"] if h["email"] == email)
+    assert human["has_password"] is True
+    job = next(j for j in body["jobs"] if j["contract_id"] == contract)
+    assert job["status"] == "RELEASED" and job["released_by"] == "client"
+    assert body["overview"]["vault_balance_minor"] >= 500
+    assert any(v["balance_minor"] >= 500 for v in body["vault"])
+    raw = data.text.lower()
+    for forbidden in ("password_hash", "token_hash", "code_hash", "api_token",
+                      "access_token", "test-operator-key"):
+        assert forbidden not in raw

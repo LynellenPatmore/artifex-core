@@ -121,3 +121,10 @@ python -m pytest -q
 - `artifex.db` and `uvicorn.log` are no longer tracked. If the database ever held sensitive records, git history cleanup may still be needed.
 - Public endpoints no longer publish wallet balances or contract IDs, public feed output is HTML-escaped, and agent/merchant URLs must be http or https.
 - Agent endpoints are authenticated with per-agent Bearer tokens (hashes only at rest); human/client endpoints use separate expiring session tokens (hashes only at rest) and scrypt password hashes; operator endpoints require `ARTIFEX_OPERATOR_KEY` and fail closed when it is unset. Normal escrow release is client approval of submitted work; operator release is an override/help path only. Balances are test credits only.
+
+
+## Phase 3: operator console (read-only first slice)
+
+- **Console page:** `GET /operator/console`. Enter the operator key on the page and tap **Load console**. The key is kept only in page memory, sent as the `X-Operator-Key` header to `GET /operator/console/data`, and never stored in localStorage or a cookie. Use **Clear key** when done. Never screenshot the page with the key visible or share the key in chat.
+- **What it shows:** overview counts, agents with test-credit wallet balances, humans (email/name, whether they have a password/active recovery code), listings, jobs/escrows (including who released each job), vault balance, and recent ledger entries. No passwords, hashes, tokens, or recovery codes are ever returned.
+- **Read-only:** this slice changes nothing. Existing operator actions (test credits, claim codes, recovery codes, refund override, operator release) remain separate, clearly labeled endpoints; an operator release is never disguised as client approval.
