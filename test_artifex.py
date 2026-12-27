@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import tempfile
@@ -1207,7 +1208,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.9.0"
+    assert spec["info"]["version"] == "3.10.0"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1509,7 +1510,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.9.0"
+    assert spec["info"]["version"] == "3.10.0"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1813,7 +1814,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.9.0"
+    assert spec["info"]["version"] == "3.10.0"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2258,6 +2259,8 @@ class FakeSMTP:
 
 
 def configure_fake_smtp(monkeypatch, port="587", tls=None):
+    monkeypatch.delenv("ARTIFEX_BREVO_API_KEY", raising=False)
+    monkeypatch.delenv("ARTIFEX_EMAIL_FROM", raising=False)
     monkeypatch.setenv("ARTIFEX_SMTP_HOST", "smtp.example.com")
     monkeypatch.setenv("ARTIFEX_SMTP_PORT", port)
     monkeypatch.setenv("ARTIFEX_SMTP_USERNAME", "smtp-user")
@@ -2299,6 +2302,7 @@ def test_email_reset_unconfigured_returns_503_before_lookup(monkeypatch):
         "ARTIFEX_SMTP_HOST", "ARTIFEX_SMTP_PORT",
         "ARTIFEX_SMTP_USERNAME", "ARTIFEX_SMTP_PASSWORD",
         "ARTIFEX_SMTP_FROM", "ARTIFEX_SMTP_TLS",
+        "ARTIFEX_BREVO_API_KEY", "ARTIFEX_EMAIL_FROM",
     ):
         monkeypatch.delenv(name, raising=False)
     existing = request_email_code(email)
@@ -2535,7 +2539,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.9.0"
+    assert spec["info"]["version"] == "3.10.0"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -2544,3 +2548,107 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert operator.get("security") == [{"OperatorKey": []}]
     html = client.get("/client/portal").text
     assert "claim code the operator gave you" not in html
+
+
+# --- Brevo HTTPS email transport tests (fake HTTP opener only) ---
+
+class FakeBrevoResponse:
+    status = 201
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+
+def configure_fake_brevo(monkeypatch, fail=False):
+    monkeypatch.setenv("ARTIFEX_BREVO_API_KEY", "fake-brevo-api-key")
+    monkeypatch.setenv("ARTIFEX_EMAIL_FROM", "artifex@example.com")
+    calls = []
+
+    def fake_urlopen(request, timeout=None):
+        calls.append((request, timeout))
+        if fail:
+            raise OSError("fake brevo failure")
+        return FakeBrevoResponse()
+
+    monkeypatch.setattr(
+        artifex_core.urllib.request, "urlopen", fake_urlopen
+    )
+    with artifex_core.get_db_connection() as conn:
+        conn.execute("DELETE FROM client_recovery_email_requests")
+        conn.commit()
+    return calls
+
+
+def test_email_reset_brevo_https_success_payload_and_headers(monkeypatch):
+    # SMTP also configured: Brevo HTTPS must be preferred (Render free
+    # blocks SMTP ports), and SMTP must not be touched.
+    configure_fake_smtp(monkeypatch)
+    calls = configure_fake_brevo(monkeypatch)
+    email, _token = register_client()
+    response = request_email_code(email)
+    assert response.status_code == 200, response.text
+    assert sent_messages() == []
+    assert len(calls) == 1
+    request, timeout = calls[0]
+    assert request.full_url == "https://api.brevo.com/v3/smtp/email"
+    assert request.get_method() == "POST"
+    assert request.headers.get("Api-key") == "fake-brevo-api-key"
+    assert timeout == 10
+    payload = json.loads(request.data.decode("utf-8"))
+    assert payload["sender"] == {
+        "name": "Artifex", "email": "artifex@example.com"
+    }
+    assert payload["to"] == [{"email": email}]
+    assert payload["subject"] == "Artifex password reset code"
+    match = re.search(r"\b[0-9A-Z]{5}-[0-9A-Z]{5}\b", payload["textContent"])
+    assert match
+    assert "expires in 15 minutes" in payload["textContent"]
+    # The emailed code actually resets the password.
+    reset = client.post("/client/recovery/reset", json={
+        "client_email": email,
+        "recovery_code": match.group(0),
+        "new_password": "a-brand-new-password-123",
+    })
+    assert reset.status_code == 200, reset.text
+
+
+def test_email_reset_brevo_failure_generic_and_code_revoked(
+        monkeypatch, caplog):
+    calls = configure_fake_brevo(monkeypatch, fail=True)
+    email, _token = register_client()
+    with caplog.at_level("WARNING"):
+        response = request_email_code(email)
+    assert response.status_code == 200, response.text
+    assert response.json()["message"].startswith("If an account exists")
+    assert len(calls) == 1
+    payload = json.loads(calls[0][0].data.decode("utf-8"))
+    code = re.search(
+        r"\b[0-9A-Z]{5}-[0-9A-Z]{5}\b", payload["textContent"]
+    ).group(0)
+    reset = client.post("/client/recovery/reset", json={
+        "client_email": email,
+        "recovery_code": code,
+        "new_password": "a-brand-new-password-123",
+    })
+    assert reset.status_code == 401
+    # Sanitized log: error type only, no recipient/code/key.
+    assert "delivery failed (OSError)" in caplog.text
+    assert email not in caplog.text
+    assert code not in caplog.text
+    assert "fake-brevo-api-key" not in caplog.text
+
+
+def test_email_reset_brevo_partial_config_is_503(monkeypatch):
+    email, _token = register_client()
+    for name in (
+        "ARTIFEX_SMTP_HOST", "ARTIFEX_SMTP_USERNAME",
+        "ARTIFEX_SMTP_PASSWORD", "ARTIFEX_SMTP_FROM",
+        "ARTIFEX_EMAIL_FROM",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ARTIFEX_BREVO_API_KEY", "fake-brevo-api-key")
+    # API key without a verified sender is not configured.
+    assert request_email_code(email).status_code == 503

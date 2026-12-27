@@ -13,7 +13,10 @@ import re
 import secrets
 import smtplib
 import ssl
+import json
 import time
+import urllib.error
+import urllib.request
 import uuid
 from decimal import Decimal, InvalidOperation
 from email.message import EmailMessage
@@ -24,7 +27,7 @@ from urllib.parse import urlparse
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.9.0"
+    version="3.10.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -815,7 +818,7 @@ def smtp_config():
     host = (os.environ.get("ARTIFEX_SMTP_HOST") or "").strip()
     username = (os.environ.get("ARTIFEX_SMTP_USERNAME") or "").strip()
     password = os.environ.get("ARTIFEX_SMTP_PASSWORD") or ""
-    sender = (os.environ.get("ARTIFEX_SMTP_FROM") or "").strip()
+    sender = (os.environ.get("ARTIFEX_EMAIL_FROM") or os.environ.get("ARTIFEX_SMTP_FROM") or "").strip()
     if not host or not username or not password.strip() or not sender:
         return None
     if any(c in host for c in " \t\r\n") or "\r" in username or "\n" in username:
@@ -858,7 +861,114 @@ def smtp_config():
     }
 
 
+BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+
+
+def _email_sender():
+    """Validated (display_name, address) sender from env, or None."""
+    sender = (
+        os.environ.get("ARTIFEX_EMAIL_FROM")
+        or os.environ.get("ARTIFEX_SMTP_FROM")
+        or ""
+    ).strip()
+    if not sender or "\r" in sender or "\n" in sender:
+        return None
+    display_name, address = parseaddr(sender)
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", address or ""):
+        return None
+    return display_name or "Artifex", address
+
+
+def _email_timeout():
+    raw = (
+        os.environ.get("ARTIFEX_EMAIL_TIMEOUT_SECONDS")
+        or os.environ.get("ARTIFEX_SMTP_TIMEOUT_SECONDS")
+        or "10"
+    ).strip()
+    try:
+        timeout = float(raw)
+    except ValueError:
+        return None
+    return timeout if 1 <= timeout <= 30 else None
+
+
+def email_config():
+    """Return email delivery config, preferring Brevo HTTPS API.
+
+    Render free web services block outbound SMTP ports 25/465/587, so
+    when ARTIFEX_BREVO_API_KEY and a verified sender are configured,
+    reset email goes over HTTPS (port 443). SMTP remains a fallback
+    for paid/local hosts. Secrets are never logged or returned.
+    """
+    api_key = (os.environ.get("ARTIFEX_BREVO_API_KEY") or "").strip()
+    sender = _email_sender()
+    timeout = _email_timeout()
+    if api_key and sender and timeout is not None:
+        if "\r" not in api_key and "\n" not in api_key:
+            return {
+                "transport": "brevo_https",
+                "api_key": api_key,
+                "sender_name": sender[0],
+                "sender_email": sender[1],
+                "timeout": timeout,
+            }
+    config = smtp_config()
+    if config is not None:
+        config = dict(config)
+        config["transport"] = "smtp"
+    return config
+
+
+def _reset_email_text(code: str) -> str:
+    return (
+        "Your Artifex password reset code is:\n\n"
+        f"{code}\n\n"
+        "It expires in 15 minutes and can be used once. Enter it in "
+        "the Artifex client portal with your new password.\n\n"
+        "If you did not request this, ignore this email. "
+        "Never share this code with anyone.\n"
+    )
+
+
+def send_password_reset_email_brevo(config, recipient: str, code: str) -> None:
+    """Send the reset code via Brevo transactional HTTPS API.
+
+    Raises on failure; caller logs only error type/status.
+    """
+    payload = json.dumps({
+        "sender": {
+            "name": config["sender_name"],
+            "email": config["sender_email"],
+        },
+        "to": [{"email": recipient}],
+        "subject": "Artifex password reset code",
+        "textContent": _reset_email_text(code),
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        BREVO_API_URL,
+        data=payload,
+        method="POST",
+        headers={
+            "api-key": config["api_key"],
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=config["timeout"]) as response:
+        status = getattr(response, "status", 200)
+        if not 200 <= int(status) < 300:
+            raise RuntimeError(f"Brevo HTTPS delivery failed ({int(status)})")
+
+
 def send_password_reset_email(config, recipient: str, code: str) -> None:
+    """Dispatch reset email via configured transport. Raises on failure."""
+    if config.get("transport") == "brevo_https":
+        send_password_reset_email_brevo(config, recipient, code)
+        return
+    send_password_reset_email_smtp(config, recipient, code)
+
+
+def send_password_reset_email_smtp(config, recipient: str, code: str) -> None:
     """Send the temporary reset code by SMTP. Raises on failure.
 
     The plaintext code exists only in this message and the caller's
@@ -868,14 +978,7 @@ def send_password_reset_email(config, recipient: str, code: str) -> None:
     message["From"] = config["from_header"]
     message["To"] = recipient
     message["Subject"] = "Artifex password reset code"
-    message.set_content(
-        "Your Artifex password reset code is:\n\n"
-        f"{code}\n\n"
-        "It expires in 15 minutes and can be used once. Enter it in "
-        "the Artifex client portal with your new password.\n\n"
-        "If you did not request this, ignore this email. "
-        "Never share this code with anyone.\n"
-    )
+    message.set_content(_reset_email_text(code))
     if config["tls_mode"] == "ssl":
         server = smtplib.SMTP_SSL(
             config["host"], config["port"], timeout=config["timeout"],
@@ -1561,7 +1664,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.9.0",
+        "version": "3.10.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -2000,7 +2103,7 @@ def request_client_recovery_email_code(
     """Email a temporary password-reset code to the account holder.
 
     This is the normal forgot-password path: the human does not need
-    the operator. If SMTP is not fully configured on the host this
+    the operator. If email delivery is not fully configured this
     returns 503 before any account lookup and does not pretend a code
     was sent. When configured, existing, legacy passwordless, and
     unknown emails all receive the same generic response; a code is
@@ -2010,12 +2113,13 @@ def request_client_recovery_email_code(
     new request revokes prior unused email codes. Requests are
     persistently throttled per normalized email (1/minute, 5/hour)
     and direct peer address (20/hour; forwarded headers are not
-    trusted), with the same generic response when limited. SMTP
+    trusted), with the same generic response when limited. Delivery
     failures also return the generic response, revoke the issued
-    code, and log only the error type — never the code, recipient,
-    or credentials.
+    code, and log only the error type/status — never the code,
+    recipient, or credentials. Brevo HTTPS API is preferred when
+    configured (Render free blocks SMTP ports); SMTP is a fallback.
     """
-    config = smtp_config()
+    config = email_config()
     if config is None:
         raise HTTPException(
             status_code=503,
@@ -2108,9 +2212,11 @@ def request_client_recovery_email_code(
         try:
             send_password_reset_email(config, recipient, code)
         except Exception as exc:  # noqa: BLE001 - generic by design
+            status = getattr(exc, "code", None)
             logger.warning(
-                "Artifex password reset email delivery failed (%s)",
+                "Artifex password reset email delivery failed (%s%s)",
                 type(exc).__name__,
+                f" {status}" if isinstance(status, int) else "",
             )
             with get_db_connection() as conn:
                 begin_write(conn, [f"client:{recipient}"])
