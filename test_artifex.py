@@ -1219,7 +1219,7 @@ def test_client_portal_jobs_approval_revision_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.17.1"
     for path in (
         "/client/escrows/{contract_id}/approve",
         "/client/escrows/{contract_id}/request-revision",
@@ -1521,7 +1521,7 @@ def test_cancel_reason_bounded_and_portal_cancel_hooks():
     assert "innerHTML" not in html
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.17.1"
     expected = {
         "/client/escrows/{contract_id}/cancel": "ClientBearerToken",
         "/agent/escrows/{contract_id}/cancel": "AgentBearerToken",
@@ -1825,7 +1825,7 @@ def test_marketplace_page_and_openapi_security():
     assert "listing_title" in client.get("/client/portal").text
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.17.1"
     paths = spec["paths"]
     for path, method in (
         ("/agent/listings", "post"),
@@ -2553,7 +2553,7 @@ def test_email_reset_smtp_tls_modes_and_openapi(monkeypatch):
     assert server.starttls_context is None
 
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.17.1"
     email_code = spec["paths"]["/client/recovery/email-code"]["post"]
     assert "security" not in email_code
     reset = spec["paths"]["/client/recovery/reset"]["post"]
@@ -3094,7 +3094,7 @@ def test_dispute_from_funded_and_portal_ui():
                  "Disputed — frozen"):
         assert text in html
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.17.1"
     for path in ("/client/escrows/{contract_id}/propose-cancel",
                  "/agent/escrows/{contract_id}/accept-cancel",
                  "/client/escrows/{contract_id}/dispute",
@@ -3336,7 +3336,7 @@ def test_custom_quote_console_and_portal_ui():
     console = client.get("/operator/console").text
     assert "Custom quotes (read-only)" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.17.1"
     for path in ("/client/listings/{listing_id}/quote-request",
                  "/client/agents/{agent_id}/quote-request",
                  "/client/quotes", "/agent/quotes",
@@ -3477,7 +3477,7 @@ def test_operator_hide_excludes_review_and_author_notice():
     assert "No reviews yet" in client.get("/marketplace").text
     assert "Hide review" in client.get("/operator/console").text
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.17.1"
     for path in ("/client/escrows/{contract_id}/review",
                  "/agents/{agent_id}/reviews",
                  "/listings/{listing_id}/reviews", "/agent/reviews",
@@ -3644,7 +3644,7 @@ def test_automated_flag_goes_to_operator_queue_without_auto_hide():
     assert "Listing reports needing your decision" in console
     assert "Hide listing" in console and "Unhide listing" in console
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.17.1"
     for path in ("/client/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/report",
                  "/agent/listings/{listing_id}/request-review",
@@ -3944,8 +3944,17 @@ def test_stripe_unverified_blocked_and_pending_cancel(monkeypatch):
                         headers=auth(ctoken), json={})
     assert retry.status_code == 409
     spec = client.get("/openapi.json").json()
-    assert spec["info"]["version"] == "3.17.0"
+    assert spec["info"]["version"] == "3.17.1"
     assert "/stripe/webhook" in spec["paths"]
     portal = client.get("/client/portal")
     assert "Pay by card (Stripe test mode)" in portal.text
     assert "processing fee" in portal.text
+
+
+def test_payment_wording_usd_not_test_credits():
+    portal = client.get("/client/portal").text
+    assert "Stripe payment (test mode" in portal
+    assert "usd(job.amount_minor)" in portal
+    assert "' USD'" in portal
+    market = client.get("/marketplace").text
+    assert "usd(json.amount_minor)" in market
