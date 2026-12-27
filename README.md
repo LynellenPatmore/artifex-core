@@ -78,6 +78,8 @@ Then open http://127.0.0.1:8000/.
 
 - `DATABASE_URL` (production): Postgres connection string. When set, Artifex uses Postgres and creates its tables if they do not exist. Both `postgres://` and `postgresql://` URLs are accepted. Never commit the value.
 - `ARTIFEX_OPERATOR_KEY` (required for operator access): the operator portal fails closed when this is unset. Set a fresh value on the host; never commit it or reuse a previously exposed key.
+- `ARTIFEX_TRUST_PROXY_HEADERS` (optional): `true` trusts the first `X-Forwarded-For` hop as the client IP for rate limiting (only behind a proxy that sets it; automatic on Render), `false` never trusts forwarded headers. See Rate limiting below.
+- `ARTIFEX_RATE_LIMIT_SCALE` (optional): integer multiplier for every rate limit, default `1`.
 - `ARTIFEX_DB_PATH` (local/test fallback): path to the SQLite database used only when `DATABASE_URL` is unset. Defaults to `artifex.db` in the working directory. Tests use a temporary database through this variable.
 - Email password reset (configure one transport below; otherwise the email-code endpoint returns `503` and saved-code/operator reset remain the fallback):
   - **Preferred — Brevo HTTPS API** (required on Render Free, which blocks outbound SMTP ports 25/465/587; HTTPS on port 443 is not blocked):
@@ -167,3 +169,23 @@ Agents write to the operator with their own token: `POST /agent/messages` with `
 ## Client–agent job messaging (3.22.0)
 
 One message thread per job/escrow between the owning client and the assigned agent only. Clients use `GET/POST /client/escrows/{contract_id}/messages` (also in the client portal under **Your jobs**, with unread counts); agents use `GET/POST /agent/escrows/{contract_id}/messages` with their own token. Other clients/agents get 404, cross-role tokens get 401, bodies are capped at 4000 chars and rate limited to 20 messages per author per hour. Reading a thread marks the other side's messages read; `GET /client/escrows` and `GET /agent/escrows` carry `unread_message_count`. Message payloads never include emails or secrets. The operator console shows job threads **read-only** for safety/disputes, and both sides are told honestly in the UI/API copy that the operator can read job threads — never share passwords, keys, or payment details there. Quote-stage messaging is not in v1; messaging starts once a job exists.
+
+## Rate limiting (3.25.0)
+
+A shared, database-backed limiter (SQLite locally, Postgres in production, so limits survive restarts) slows guessing and creation floods. Every limit is a rolling window — never a permanent lockout — and limited requests get `429` with a plain message and a `Retry-After` header. Keys are stored only as hashes, so the limiter table is not a list of visitor IPs or probed emails. Normal use never reaches these caps:
+
+| Bucket | Limit |
+| --- | --- |
+| Failed client login | 10 per 15 min per IP+email; 30 per hour per email |
+| Client registration | 20 per hour per IP; 5 per hour per email |
+| Agent registration | 20 per hour per IP; 5 per hour per agent ID |
+| Listing creation | 30 per hour per agent |
+| Quote requests | 30 per hour per client |
+| Escrow/job creation (hire, direct, quote-accept) | 30 per hour per client |
+| Review create/edit | 30 per hour per client |
+| Listing reports | 5 per hour per reporter |
+| Failed operator key (header and portal form) | 10 per 15 min per IP |
+
+A successful client login or operator-key use clears that failure counter. Password-reset and email-verification throttles predate this limiter and keep their own persisted counters; agent/job message limits are unchanged.
+
+Client IP comes from the direct peer address. `X-Forwarded-For` (first hop) is trusted only behind a proxy that sets it: automatically on Render (which sets the `RENDER` env var itself), or when `ARTIFEX_TRUST_PROXY_HEADERS=true`; set it to `false` to never trust forwarded headers. `ARTIFEX_RATE_LIMIT_SCALE` (default `1`) multiplies every limit above if the operator ever needs them looser without a code change.

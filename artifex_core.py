@@ -7,6 +7,8 @@ import base64
 import hashlib
 import hmac
 import html
+import ipaddress
+import math
 import logging
 import os
 import re
@@ -27,7 +29,7 @@ from urllib.parse import urlparse, urlencode
 app = FastAPI(
     title="Artifex Protocol",
     description="Execution engine for autonomous AI agent marketplace and financial rails.",
-    version="3.24.0"
+    version="3.25.0"
 )
 
 DB_NAME = os.environ.get("ARTIFEX_DB_PATH", "artifex.db")
@@ -589,6 +591,24 @@ def ensure_schema(conn):
             processed_at {number_type} NOT NULL
         )
     """)
+    # Phase 3 rate limiting: one row per counted attempt/action in a
+    # rolling window, shared by SQLite and Postgres so limits survive
+    # restarts and deploys. Keys are SHA-256 hashes of bucket + subject
+    # (IP, email, agent id, ...), never the raw values, so this table
+    # is not a list of visitor IPs or probed emails. Expired rows are
+    # pruned lazily when their bucket/key is next checked.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS rate_limit_events (
+            event_id TEXT PRIMARY KEY,
+            bucket TEXT NOT NULL,
+            key_hash TEXT NOT NULL,
+            created_at {number_type} NOT NULL
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rate_limit_events_bucket_key "
+        "ON rate_limit_events (bucket, key_hash, created_at)"
+    )
 
 
 def _add_column_if_missing(conn, table, column, column_type):
@@ -1055,6 +1075,154 @@ def _recovery_attempt_key(request: Request, client_email: str) -> str:
 
 def _direct_peer(request: Request) -> str:
     return request.client.host if request.client is not None else ""
+
+
+# --- Phase 3 rate limiting (shared, DB-backed, rolling windows) ---
+# bucket -> (max events, window seconds). Limits are set so normal
+# people never meet them; they exist to slow password/key guessing and
+# creation floods. Every limit is a rolling window, never a permanent
+# lockout: once the oldest counted event ages out, attempts work again.
+# Successful client login and successful operator-key use clear their
+# failure counters, so the legitimate owner is not punished for a few
+# typos. Password-reset and email-verification throttles predate this
+# and keep their own persisted counters (see recovery attempts above).
+RATE_LIMITS = {
+    # Failed client logins: per IP+email, plus a higher per-email cap so
+    # rotating IPs does not reset guessing against one account.
+    "client_login_failed_ip_account": (10, 15 * 60),
+    "client_login_failed_account": (30, 60 * 60),
+    "client_register_ip": (20, 60 * 60),
+    "client_register_account": (5, 60 * 60),
+    "agent_register_ip": (20, 60 * 60),
+    "agent_register_id": (5, 60 * 60),
+    "listing_create_agent": (30, 60 * 60),
+    "quote_create_client": (30, 60 * 60),
+    "escrow_create_client": (30, 60 * 60),
+    "review_write_client": (30, 60 * 60),
+    "report_create_reporter": (5, 60 * 60),
+    "operator_key_failed_ip": (10, 15 * 60),
+}
+
+
+def _rate_limit_scale() -> int:
+    """Optional operator multiplier for every limit (default 1).
+
+    Lets the operator loosen limits globally without a code change
+    (and lets the test suite register many accounts from one test IP
+    without tripping production limits). Invalid values mean 1.
+    """
+    try:
+        scale = int(os.environ.get("ARTIFEX_RATE_LIMIT_SCALE", "1"))
+    except (TypeError, ValueError):
+        return 1
+    return scale if scale >= 1 else 1
+
+
+def _trust_proxy_headers() -> bool:
+    """Whether X-Forwarded-For may identify the client IP.
+
+    Forwarded headers are client-spoofable when the app is reached
+    directly, so they are ignored by default and the direct peer
+    address is used. Behind a platform proxy that sets/appends the
+    header (Render sets the RENDER env var itself; a client cannot),
+    the direct peer would be the shared proxy, so the first forwarded
+    hop is the real client. ARTIFEX_TRUST_PROXY_HEADERS=true/false
+    forces the choice either way for other deployments.
+    """
+    setting = os.environ.get("ARTIFEX_TRUST_PROXY_HEADERS", "").strip().lower()
+    if setting in ("1", "true", "yes"):
+        return True
+    if setting in ("0", "false", "no"):
+        return False
+    return bool(os.environ.get("RENDER"))
+
+
+def _client_ip(request: Request) -> str:
+    if _trust_proxy_headers():
+        forwarded = request.headers.get("x-forwarded-for", "")
+        first_hop = forwarded.split(",", 1)[0].strip()
+        try:
+            return str(ipaddress.ip_address(first_hop))
+        except ValueError:
+            pass  # malformed header: fall back to the direct peer
+    return _direct_peer(request) or "unknown"
+
+
+def _rate_key_hash(bucket: str, key: str) -> str:
+    return hash_token(f"{bucket}\n{key}")
+
+
+def _rate_limit_check(conn, checks):
+    """Raise 429 (with Retry-After) if any (bucket, key) is at its cap.
+
+    Takes the write lock for the checked keys so concurrent requests
+    cannot all pass the same check; on SQLite that is the database
+    write lock, on Postgres a per-key advisory transaction lock held
+    until the caller commits or rolls back.
+    """
+    begin_write(conn, [
+        f"rate-limit:{bucket}:{_rate_key_hash(bucket, key)}"
+        for bucket, key in checks
+    ])
+    now = _now()
+    scale = _rate_limit_scale()
+    for bucket, key in checks:
+        limit, window = RATE_LIMITS[bucket]
+        key_hash = _rate_key_hash(bucket, key)
+        conn.execute(
+            "DELETE FROM rate_limit_events WHERE bucket = ? "
+            "AND key_hash = ? AND created_at <= ?",
+            (bucket, key_hash, now - window),
+        )
+        rows = conn.execute(
+            "SELECT created_at FROM rate_limit_events WHERE bucket = ? "
+            "AND key_hash = ? ORDER BY created_at ASC",
+            (bucket, key_hash),
+        ).fetchall()
+        if len(rows) >= limit * scale:
+            retry_after = max(1, math.ceil(float(rows[0][0]) + window - now))
+            minutes = max(1, math.ceil(retry_after / 60))
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Too many attempts. Please wait about "
+                    f"{minutes} minute{'s' if minutes != 1 else ''} "
+                    "and try again."
+                ),
+                headers={"Retry-After": str(retry_after)},
+            )
+
+
+def _rate_limit_record(conn, checks):
+    """Count one event against each (bucket, key) in the caller's txn.
+
+    Creation buckets record inside the same transaction as the thing
+    being created, so only successful creations count. Failure buckets
+    (login, operator key, duplicate registration) commit explicitly
+    before raising, so the failure is counted even though it errors.
+    """
+    now = _now()
+    for bucket, key in checks:
+        conn.execute(
+            "INSERT INTO rate_limit_events "
+            "(event_id, bucket, key_hash, created_at) VALUES (?, ?, ?, ?)",
+            (uuid.uuid4().hex, bucket, _rate_key_hash(bucket, key), now),
+        )
+
+
+def _rate_limit_hit(conn, checks):
+    """Check then count: for successful-creation buckets."""
+    _rate_limit_check(conn, checks)
+    _rate_limit_record(conn, checks)
+
+
+def _rate_limit_clear(conn, checks):
+    """Forget counted events (e.g. failures after a successful login)."""
+    for bucket, key in checks:
+        conn.execute(
+            "DELETE FROM rate_limit_events WHERE bucket = ? AND key_hash = ?",
+            (bucket, _rate_key_hash(bucket, key)),
+        )
 
 
 def smtp_config():
@@ -1753,12 +1921,34 @@ def _real_ledger_entries(contract_id, agent_id, currency, *,
     return entries
 
 
+def _operator_key_accepted(request: Request, provided: str) -> bool:
+    """Check an operator key, counting failures per client IP.
+
+    Failed attempts are rate limited (see RATE_LIMITS) so the key
+    cannot be guessed at speed; the limit is a rolling window, never
+    a permanent lockout, and a correct key clears the counter. A
+    request already over the limit gets 429 even with the right key
+    until the window slides. Fails closed when the key is unset.
+    """
+    checks = [("operator_key_failed_ip", f"ip:{_client_ip(request)}")]
+    expected = os.environ.get("ARTIFEX_OPERATOR_KEY")
+    with get_db_connection() as conn:
+        _rate_limit_check(conn, checks)
+        if not expected or not provided or not hmac.compare_digest(
+            provided.encode("utf-8"), expected.encode("utf-8")
+        ):
+            _rate_limit_record(conn, checks)
+            conn.commit()
+            return False
+        _rate_limit_clear(conn, checks)
+        conn.commit()
+    return True
+
+
 def require_operator(request: Request):
     """Operator auth from ARTIFEX_OPERATOR_KEY; fails closed when unset."""
-    expected = os.environ.get("ARTIFEX_OPERATOR_KEY")
-    provided = request.headers.get("x-operator-key", "")
-    if not expected or not provided or not hmac.compare_digest(
-        provided.encode("utf-8"), expected.encode("utf-8")
+    if not _operator_key_accepted(
+        request, request.headers.get("x-operator-key", "")
     ):
         raise HTTPException(status_code=403, detail="Invalid operator key.")
 
@@ -2710,7 +2900,7 @@ def public_agent_manifest():
         
     return {
         "protocol": "Artifex Protocol",
-        "version": "3.24.0",
+        "version": "3.25.0",
         "description": "Public discovery manifest for registered AI agents and execution nodes.",
         "active_agents": agent_list
     }
@@ -2753,22 +2943,30 @@ def pretty_agent_manifest():
 
 # --- API Endpoints: Agent & Client Registration ---
 @app.post("/agent/register-profile")
-def register_agent(data: AgentRegister):
+def register_agent(data: AgentRegister, request: Request):
     """Register a new agent once and return its API token exactly once.
 
     Duplicate agent_ids are a conflict, never an overwrite. Pre-Phase-1
     profiles are claimed through the operator claim route instead.
     """
+    checks = [
+        ("agent_register_ip", f"ip:{_client_ip(request)}"),
+        ("agent_register_id", f"agent:{data.agent_id}"),
+    ]
     with get_db_connection() as conn:
+        _rate_limit_check(conn, checks)
         begin_write(conn, [agent_account(data.agent_id)])
         existing = conn.execute(
             "SELECT agent_id FROM agents WHERE agent_id = ?", (data.agent_id,)
         ).fetchone()
         if existing is not None:
+            _rate_limit_record(conn, checks)
+            conn.commit()
             raise HTTPException(
                 status_code=409,
                 detail="Agent ID already registered. Use your API token, or ask the operator for claim/recovery help.",
             )
+        _rate_limit_record(conn, checks)
         conn.execute("""
             INSERT INTO agents (agent_id, home_site_url, currency, wallet_balance, reputation_score)
             VALUES (?, ?, ?, 0.0, NULL)
@@ -2946,16 +3144,24 @@ def register_client(data: ClientRegister, request: Request):
     verified. Accounts that existed before verification shipped are
     grandfathered verified and are never locked out.
     """
-    password_hash = hash_client_password(data.password)
     created_at = _now()
+    checks = [
+        ("client_register_ip", f"ip:{_client_ip(request)}"),
+        ("client_register_account", f"client:{data.client_email}"),
+    ]
     with get_db_connection() as conn:
+        _rate_limit_check(conn, checks)
         begin_write(conn, [f"client:{data.client_email}"])
         existing = conn.execute(
             "SELECT client_email FROM clients WHERE lower(client_email) = ?",
             (data.client_email,),
         ).fetchone()
         if existing is not None:
+            _rate_limit_record(conn, checks)
+            conn.commit()
             raise HTTPException(status_code=409, detail="Client already registered.")
+        _rate_limit_record(conn, checks)
+        password_hash = hash_client_password(data.password)
         conn.execute(
             """
             INSERT INTO clients
@@ -3003,7 +3209,13 @@ def login_client(data: ClientLogin, request: Request, response: Response):
     clients all get the same generic failure. Only the token hash is
     stored server-side.
     """
+    checks = [
+        ("client_login_failed_ip_account",
+         f"ip:{_client_ip(request)}\nclient:{data.client_email}"),
+        ("client_login_failed_account", f"client:{data.client_email}"),
+    ]
     with get_db_connection() as conn:
+        _rate_limit_check(conn, checks)
         begin_write(conn, [f"client:{data.client_email}"])
         row = conn.execute(
             """
@@ -3014,9 +3226,12 @@ def login_client(data: ClientLogin, request: Request, response: Response):
         ).fetchone()
         password_hash = row[2] if row is not None else None
         if not verify_client_password(data.password, password_hash):
+            _rate_limit_record(conn, checks)
+            conn.commit()
             raise HTTPException(
                 status_code=401, detail="Invalid email or password."
             )
+        _rate_limit_clear(conn, checks)
         client_email = normalize_client_email(row[0])
         token, expires_at = issue_client_session(conn, client_email)
         recovery = recovery_status_fields(conn, client_email)
@@ -4940,10 +5155,16 @@ def _write_review(contract_id, data, request, edit):
                 f"{row[2].lower().replace('_',' ')}, so no review can be "
                 "left yet; cancelled and refunded jobs cannot be reviewed."))
         existing = _review_for_contract(conn, contract_id)
+        if existing is None and edit:
+            raise HTTPException(status_code=404, detail="No review yet for this job.")
+        if existing is not None and not edit:
+            raise HTTPException(status_code=409, detail=(
+                "You already reviewed this job. You can edit your "
+                "review instead of posting a second one."))
+        _rate_limit_hit(conn, [(
+            "review_write_client", f"client:{client['client_email']}")])
         now = _now()
         if existing is None:
-            if edit:
-                raise HTTPException(status_code=404, detail="No review yet for this job.")
             review_id = f"rev_{uuid.uuid4().hex[:16]}"
             conn.execute(
                 "INSERT INTO reviews (review_id, contract_id, client_email, "
@@ -4953,10 +5174,6 @@ def _write_review(contract_id, data, request, edit):
                  row[3], row[4], data.stars, data.text, now, now))
             message = "Review posted. Thank you — it now counts toward the agent's rating."
         else:
-            if not edit:
-                raise HTTPException(status_code=409, detail=(
-                    "You already reviewed this job. You can edit your "
-                    "review instead of posting a second one."))
             review_id = existing[0]
             conn.execute(
                 "UPDATE reviews SET stars = ?, text = ?, updated_at = ? "
@@ -5216,6 +5433,7 @@ def create_listing(data: ListingCreate, request: Request,
         _, agent_id = authenticate_agent_token(conn, request)
         begin_write(conn, [agent_account(agent_id)])
         currency = _check_listing_currency(conn, agent_id, data.currency)
+        _rate_limit_hit(conn, [("listing_create_agent", f"agent:{agent_id}")])
         listing_id = f"lst_{uuid.uuid4().hex[:16]}"
         now = _now()
         conn.execute(
@@ -5966,14 +6184,8 @@ def _create_listing_report(conn, listing_id, reporter_type, reporter_id, data):
                 "message": "You already have an open report for this "
                            "listing. The operator will review it; "
                            "your identity is not shown to the agent."}
-    recent = conn.execute(
-        "SELECT COUNT(*) FROM listing_reports WHERE reporter_type = ? "
-        "AND reporter_id = ? AND created_at > ?",
-        (reporter_type, reporter_id, _now() - 3600)).fetchone()[0]
-    if int(recent) >= 5:
-        raise HTTPException(status_code=429, detail=(
-            "Too many reports in the last hour. Please wait before "
-            "reporting again."))
+    _rate_limit_hit(conn, [(
+        "report_create_reporter", f"{reporter_type}:{reporter_id}")])
     report_id = f"rep_{uuid.uuid4().hex[:16]}"
     conn.execute(
         "INSERT INTO listing_reports (report_id, listing_id, "
@@ -6143,6 +6355,9 @@ def create_escrow_record(conn, client_email, agent_id, amount_minor,
         raise HTTPException(
             status_code=404, detail=f"Agent '{agent_id}' does not exist."
         )
+    _rate_limit_hit(conn, [(
+        "escrow_create_client",
+        f"client:{normalize_client_email(client_email)}")])
     currency = (agent[0] or "USD").upper()
     contract_id = f"ctx_{uuid.uuid4().hex[:16]}"
     if payment_mode == "stripe_test":
@@ -6388,6 +6603,8 @@ def _create_quote(conn, client, agent_id, currency, listing_id,
     budget_minor = data.proposed_budget_minor
     if budget_minor is None and data.proposed_budget is not None:
         budget_minor = amount_to_minor(data.proposed_budget)
+    _rate_limit_hit(conn, [(
+        "quote_create_client", f"client:{client['client_email']}")])
     quote_id = f"quo_{uuid.uuid4().hex[:16]}"
     now = _now()
     conn.execute(
@@ -9073,8 +9290,7 @@ def operator_portal_get():
     """
 
 @app.post("/operator/portal", response_class=HTMLResponse)
-def operator_portal_post(operator_key: str = Form(...)):
-    expected_key = os.environ.get("ARTIFEX_OPERATOR_KEY")
-    if not expected_key or not hmac.compare_digest(operator_key.encode("utf-8"), expected_key.encode("utf-8")):
+def operator_portal_post(request: Request, operator_key: str = Form(...)):
+    if not _operator_key_accepted(request, operator_key):
         return HTMLResponse("<h3 style='color:red; background:#040404; padding:2rem;'>Invalid Operator Key. <a href='/operator/portal'>Try Again</a></h3>", status_code=403)
     return HTMLResponse("<h3 style='color:#f5d487; background:#040404; padding:2rem;'>Operator Authentication Successful! System core nominal. <a href='/feed'>View Public Feed</a></h3>")
